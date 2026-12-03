@@ -23,7 +23,7 @@ class CMS115Organizer(_PluginBase):
     plugin_name = "CMS115自动整理"
     plugin_desc = "基于 CMS 同步事件，自动识别并整理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png"
-    plugin_version = "1.0.7"
+    plugin_version = "1.0.8"
     plugin_author = "yufelix"
     author_url = "https://github.com/yufelix1"
     plugin_config_prefix = "cms115organizer_"
@@ -32,8 +32,8 @@ class CMS115Organizer(_PluginBase):
 
     # 默认定时任务 Cron 表达式
     DEFAULT_CRON = "25,55 8-23 * * *"
-    # 查询时间窗口（分钟）
-    WINDOW_MINUTES = 30
+    # 无法从 Cron 推算上一调度点时的回退窗口（分钟）
+    FALLBACK_WINDOW_MINUTES = 30
     # 默认 115 存储标识
     DEFAULT_STORAGE = "u115"
 
@@ -85,15 +85,7 @@ class CMS115Organizer(_PluginBase):
         if not self.get_state():
             return []
 
-        cron_expr = self._cron or self.DEFAULT_CRON
-        try:
-            trigger = CronTrigger.from_crontab(cron_expr)
-        except Exception as err:
-            logger.warning(
-                f"Cron 表达式 {cron_expr!r} 无效（{err}），"
-                f"回退默认表达式：{self.DEFAULT_CRON}"
-            )
-            trigger = CronTrigger.from_crontab(self.DEFAULT_CRON)
+        trigger = self._build_cron_trigger()
 
         return [
             {
@@ -215,7 +207,7 @@ class CMS115Organizer(_PluginBase):
             logger.error(f"停止后台服务失败：{err}")
 
     def run_organize(self, now: Optional[datetime] = None) -> Dict[str, Any]:
-        """执行一次半小时窗口的 CMS 记录扫描与 115 待整理目录整理任务。"""
+        """按当前 Cron 调度窗口执行一次 CMS 记录扫描与 115 待整理目录整理任务。"""
         lock = self._get_lock()
         if not lock.acquire(blocking=False):
             logger.warning("上一次整理任务仍在运行，跳过本次触发")
@@ -225,6 +217,81 @@ class CMS115Organizer(_PluginBase):
             return self._execute_organize(now=now)
         finally:
             lock.release()
+
+    def _build_cron_trigger(self, timezone: Any = None) -> CronTrigger:
+        """按当前配置的 Cron 表达式构建触发器，无效时回退默认表达式。"""
+        cron_expr = str(self._cron or "").strip() or self.DEFAULT_CRON
+        kwargs = {"timezone": timezone} if timezone is not None else {}
+        try:
+            return CronTrigger.from_crontab(cron_expr, **kwargs)
+        except Exception as err:
+            logger.warning(
+                f"Cron 表达式 {cron_expr!r} 无效（{err}），"
+                f"回退默认表达式：{self.DEFAULT_CRON}"
+            )
+            return CronTrigger.from_crontab(self.DEFAULT_CRON, **kwargs)
+
+    def _calculate_window(
+        self, now: Optional[datetime] = None
+    ) -> Tuple[datetime, datetime]:
+        """按当前 Cron 表达式计算本次扫描时间窗口 [window_start, window_end]。"""
+        window_end = self._normalize_datetime(now) if now else datetime.now()
+        trigger = self._build_cron_trigger(timezone=pytz.UTC)
+        window_start = self._find_previous_fire_time(
+            trigger, window_end.replace(second=0, microsecond=0)
+        )
+        if window_start is None:
+            logger.warning(
+                f"无法根据 Cron 表达式 {self._cron!r} 推算上一调度点，"
+                f"回退默认 {self.FALLBACK_WINDOW_MINUTES} 分钟窗口"
+            )
+            window_start = window_end - timedelta(
+                minutes=self.FALLBACK_WINDOW_MINUTES
+            )
+        return window_start, window_end
+
+    @staticmethod
+    def _find_previous_fire_time(
+        trigger: CronTrigger, ref_minute: datetime
+    ) -> Optional[datetime]:
+        """利用 CronTrigger 反向查找严格早于 ref_minute 的最近一次触发时间。"""
+        target = ref_minute.replace(second=0, microsecond=0, tzinfo=pytz.UTC)
+        lookbacks = (
+            timedelta(hours=2),
+            timedelta(days=1),
+            timedelta(days=7),
+            timedelta(days=35),
+            timedelta(days=400),
+            timedelta(days=1500),
+        )
+
+        high = target
+        best: Optional[datetime] = None
+        for lookback in lookbacks:
+            low = target - lookback
+            candidate = trigger.get_next_fire_time(None, low)
+            if candidate is not None and candidate < high:
+                best = candidate
+                break
+            high = low
+
+        if best is None:
+            return None
+
+        while best + timedelta(minutes=1) < high:
+            span_minutes = int((high - best).total_seconds() // 60)
+            if span_minutes <= 1:
+                break
+            mid = best + timedelta(minutes=span_minutes // 2)
+            candidate = trigger.get_next_fire_time(None, mid)
+            if candidate is not None and candidate < high:
+                if candidate <= best:
+                    break
+                best = candidate
+            else:
+                high = mid
+
+        return best.replace(tzinfo=None)
 
     def _get_lock(self) -> threading.Lock:
         """延迟获取实例级互斥锁，避免绕过 __init__ 初始化时锁缺失。"""
@@ -259,16 +326,12 @@ class CMS115Organizer(_PluginBase):
 
     def _execute_organize(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """执行核心整理流程并返回本次运行统计摘要。"""
-        window_end = self._normalize_datetime(now) if now else datetime.now()
-        window_start = window_end - timedelta(minutes=self.WINDOW_MINUTES)
+        window_start, window_end = self._calculate_window(now=now)
         window_text = self._format_window(window_start, window_end)
         summary: Dict[str, Any] = {
             "status": "ok",
             "run_time": window_end.strftime("%Y-%m-%d %H:%M:%S"),
-            "window": (
-                f"{window_start.strftime('%H:%M:%S')} ~ "
-                f"{window_end.strftime('%H:%M:%S')}"
-            ),
+            "window": window_text,
             "total_rows": 0,
             "dedup_count": 0,
             "candidates": 0,
