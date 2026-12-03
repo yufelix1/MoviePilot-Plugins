@@ -92,7 +92,7 @@ class AB115Organizer(_PluginBase):
             trigger = CronTrigger.from_crontab(self.SCHEDULE_CRON)
         except Exception as err:
             logger.error(
-                f"【{self.plugin_name}】代码常量 SCHEDULE_CRON={self.SCHEDULE_CRON!r} 无效，"
+                f"代码常量 SCHEDULE_CRON={self.SCHEDULE_CRON!r} 无效，"
                 f"无法注册定时服务：{err}"
             )
             return []
@@ -222,13 +222,13 @@ class AB115Organizer(_PluginBase):
                     self._scheduler.shutdown()
                 self._scheduler = None
         except Exception as err:
-            logger.error(f"【{self.plugin_name}】停止后台服务失败：{err}")
+            logger.error(f"停止后台服务失败：{err}")
 
     def run_upload(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """执行一次批量读取待处理记录、上传至 115 并更新数据库状态的任务。"""
         lock = self._get_lock()
         if not lock.acquire(blocking=False):
-            logger.warning(f"【{self.plugin_name}】上一次上传任务仍在运行，跳过本次触发")
+            logger.warning("上一次上传任务仍在运行，跳过本次触发")
             return {"status": "busy"}
 
         try:
@@ -256,7 +256,7 @@ class AB115Organizer(_PluginBase):
         """调度一次性立即执行的后台上传任务。"""
         self._scheduler = BackgroundScheduler(timezone=settings.TZ)
         run_date = datetime.now(tz=pytz.timezone(settings.TZ)) + timedelta(seconds=3)
-        logger.info(f"【{self.plugin_name}】已触发立即运行一次，预计 3 秒后执行")
+        logger.info("已触发立即运行一次，预计 3 秒后执行")
         self._scheduler.add_job(
             func=self.run_upload,
             trigger="date",
@@ -281,27 +281,27 @@ class AB115Organizer(_PluginBase):
 
         if not self._db_path or not self._upload_dir or not self._path_mappings:
             logger.warning(
-                f"【{self.plugin_name}】配置不完整，请设置数据库路径、115 上传目录及路径映射"
+                "配置不完整，请设置数据库路径、115 上传目录及路径映射"
             )
             summary["status"] = "invalid_config"
             return summary
 
         db_path = Path(self._db_path)
         if not db_path.is_file():
-            logger.error(f"【{self.plugin_name}】数据库文件不存在：{db_path}")
+            logger.error(f"数据库文件不存在：{db_path}")
             summary["status"] = "db_not_found"
             return summary
 
         try:
             pending_paths = self._fetch_pending_file_paths(db_path, self.BATCH_SIZE)
         except sqlite3.Error as err:
-            logger.error(f"【{self.plugin_name}】读取数据库待处理记录失败：{err}")
+            logger.error(f"读取数据库待处理记录失败：{err}")
             summary["status"] = "db_error"
             return summary
 
         summary["fetched"] = len(pending_paths)
         if not pending_paths:
-            logger.info(f"【{self.plugin_name}】数据库中暂无待处理记录")
+            logger.info("数据库中暂无待处理记录")
             return summary
 
         storage_chain = StorageChain()
@@ -311,7 +311,7 @@ class AB115Organizer(_PluginBase):
             mapped = self._map_file_path(db_file_path)
             if not mapped:
                 logger.warning(
-                    f"【{self.plugin_name}】跳过记录：未匹配任何路径映射规则（file_path={db_file_path}）"
+                    f"跳过记录：未匹配任何路径映射规则（file_path={db_file_path}）"
                 )
                 summary["skipped"] += 1
                 continue
@@ -319,7 +319,7 @@ class AB115Organizer(_PluginBase):
             local_path, rel_path = mapped
             if not local_path.is_file():
                 logger.warning(
-                    f"【{self.plugin_name}】跳过记录：本地文件不存在（{local_path}，源记录：{db_file_path}）"
+                    f"跳过记录：本地文件不存在（{local_path}，源记录：{db_file_path}）"
                 )
                 summary["skipped"] += 1
                 continue
@@ -332,7 +332,7 @@ class AB115Organizer(_PluginBase):
             )
             if not target_dir_item:
                 logger.error(
-                    f"【{self.plugin_name}】上传失败：无法定位或创建 115 目标目录 {target_dir_posix}"
+                    f"上传失败：无法定位或创建 115 目标目录 {target_dir_posix}"
                 )
                 summary["failed"] += 1
                 continue
@@ -345,14 +345,14 @@ class AB115Organizer(_PluginBase):
                 )
             except Exception as err:
                 logger.error(
-                    f"【{self.plugin_name}】上传文件到 115 异常：{local_path} -> {target_dir_posix}，错误：{err}"
+                    f"上传文件到 115 异常：{local_path} -> {target_dir_posix}，错误：{err}"
                 )
                 summary["failed"] += 1
                 continue
 
             if not uploaded_item:
                 logger.error(
-                    f"【{self.plugin_name}】上传文件到 115 失败（返回空结果）：{local_path} -> {target_dir_posix}"
+                    f"上传文件到 115 失败（返回空结果）：{local_path} -> {target_dir_posix}"
                 )
                 summary["failed"] += 1
                 continue
@@ -362,14 +362,14 @@ class AB115Organizer(_PluginBase):
                 updated_rows = self._mark_record_uploaded(db_path, db_file_path, updated_at)
             except sqlite3.Error as err:
                 logger.error(
-                    f"【{self.plugin_name}】文件已上传但更新数据库状态失败（file_path={db_file_path}）：{err}"
+                    f"文件已上传但更新数据库状态失败（file_path={db_file_path}）：{err}"
                 )
                 summary["failed"] += 1
                 continue
 
             if updated_rows <= 0:
                 logger.warning(
-                    f"【{self.plugin_name}】文件已上传但未在数据库中匹配到待更新记录（file_path={db_file_path}）"
+                    f"文件已上传但未在数据库中匹配到待更新记录（file_path={db_file_path}）"
                 )
                 summary["failed"] += 1
                 continue
@@ -377,11 +377,11 @@ class AB115Organizer(_PluginBase):
             summary["uploaded"] += 1
             remote_file_posix = str(PurePosixPath(target_dir_posix) / local_path.name)
             logger.info(
-                f"【{self.plugin_name}】上传成功并标记已上传：{local_path} -> {remote_file_posix}"
+                f"上传成功并标记已上传：{local_path} -> {remote_file_posix}"
             )
 
         logger.info(
-            f"【{self.plugin_name}】本次任务完成：读取 {summary['fetched']} 条，"
+            f"本次任务完成：读取 {summary['fetched']} 条，"
             f"上传成功 {summary['uploaded']} 条，跳过 {summary['skipped']} 条，失败 {summary['failed']} 条"
         )
         return summary
@@ -436,7 +436,7 @@ class AB115Organizer(_PluginBase):
                 continue
             if ":" not in line:
                 logger.warning(
-                    f"【{self.plugin_name}】忽略第 {line_no} 行无效路径映射（缺少冒号分隔符）：{line}"
+                    f"忽略第 {line_no} 行无效路径映射（缺少冒号分隔符）：{line}"
                 )
                 continue
 
@@ -445,7 +445,7 @@ class AB115Organizer(_PluginBase):
             dst_prefix = self._normalize_prefix(dst_raw)
             if not src_prefix or not dst_prefix:
                 logger.warning(
-                    f"【{self.plugin_name}】忽略第 {line_no} 行不完整路径映射：{line}"
+                    f"忽略第 {line_no} 行不完整路径映射：{line}"
                 )
                 continue
             mappings.append((src_prefix, dst_prefix))
@@ -596,7 +596,7 @@ class AB115Organizer(_PluginBase):
                     child_item = storage_chain.create_folder(current_item, segment)
                 except Exception as err:
                     logger.error(
-                        f"【{self.plugin_name}】创建 115 目录 {next_str} 异常：{err}"
+                        f"创建 115 目录 {next_str} 异常：{err}"
                     )
                     child_item = None
 
@@ -606,7 +606,7 @@ class AB115Organizer(_PluginBase):
                     ) or self._find_remote_subdir(storage_chain, current_item, segment)
 
             if not child_item:
-                logger.error(f"【{self.plugin_name}】创建 115 目录失败：{next_str}")
+                logger.error(f"创建 115 目录失败：{next_str}")
                 return None
 
             dir_cache[next_str] = child_item
@@ -625,7 +625,7 @@ class AB115Organizer(_PluginBase):
             )
         except Exception as err:
             logger.debug(
-                f"【{self.plugin_name}】查询 115 目录 {dir_posix} 失败：{err}"
+                f"查询 115 目录 {dir_posix} 失败：{err}"
             )
             return None
 
@@ -641,7 +641,7 @@ class AB115Organizer(_PluginBase):
             entries = storage_chain.list_files(parent_item, recursion=False) or []
         except Exception as err:
             logger.debug(
-                f"【{self.plugin_name}】列举 115 目录 {parent_item.path} 失败：{err}"
+                f"列举 115 目录 {parent_item.path} 失败：{err}"
             )
             return None
 
