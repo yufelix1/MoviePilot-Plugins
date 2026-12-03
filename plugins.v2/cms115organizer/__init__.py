@@ -1,16 +1,13 @@
-from __future__ import annotations
-
 import json
 import sqlite3
-from contextlib import closing
-from dataclasses import dataclass
+import threading
 from datetime import datetime, timedelta
-from pathlib import Path, PurePosixPath
-from threading import Event, Lock
-from time import monotonic
-from typing import Any, Callable, Optional
-from zoneinfo import ZoneInfo
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
+import pytz
+from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 from app.chain.storage import StorageChain
@@ -22,464 +19,588 @@ from app.plugins import _PluginBase
 from app.schemas import FileItem
 
 
-# 每天 8–23 点的 25、55 分运行，单轮最多执行 20 分钟。
-RUN_TIMEOUT_SECONDS = 20 * 60
-DEFAULT_CRON = "25,55 8-23 * * *"
-
-DEFAULTS = {
-    "enabled": False,
-    "db_path": "",
-    "source_directory_id": "",
-}
-
-
 class CMS115Organizer(_PluginBase):
     plugin_name = "CMS115自动整理"
     plugin_desc = "基于 CMS 同步事件，自动识别并整理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png"
-    plugin_version = "1.0.5"
+    plugin_version = "1.0.6"
     plugin_author = "yufelix"
     author_url = "https://github.com/yufelix1"
     plugin_config_prefix = "cms115organizer_"
-    plugin_order = 100
+    plugin_order = 50
     auth_level = 1
 
-    def __init__(self):
-        super().__init__()
-        # 重载配置时保留执行锁，避免旧任务尚未结束时重复执行。
-        self._state_lock = Lock()
-        self._run_lock = Lock()
-        self._stopped = Event()
-        self._config = dict(DEFAULTS)
-        self._options: Options | None = None
+    # 默认定时任务 Cron 表达式
+    DEFAULT_CRON = "25,55 8-23 * * *"
+    # 查询时间窗口（分钟）
+    WINDOW_MINUTES = 30
+    # 默认 115 存储标识
+    DEFAULT_STORAGE = "u115"
 
-    def init_plugin(self, config: dict = None):
-        """停止旧任务并读取配置，旧回调继续持有已取消的退出事件。"""
-        with self._state_lock:
-            self._stopped.set()
-            self._config = {
-                key: (config or {}).get(key, value) for key, value in DEFAULTS.items()
-            }
-            self._options = None
-            if self._config["enabled"]:
-                try:
-                    options = Options.from_config(self._config)
-                    # 启动前检查可读性与表结构，不读取事件或访问网盘。
-                    with CmsDatabase(options.db_path):
-                        pass
-                    self._options = options
-                except (ValueError, TypeError, OSError, sqlite3.DatabaseError) as error:
-                    logger.error(f"配置无效：{error}")
-            self._stopped = Event()
+    # 运行时配置状态
+    _enabled: bool = False
+    _onlyonce: bool = False
+    _cron: str = DEFAULT_CRON
+    _cms_db_path: str = ""
+    _watch_dir_id: str = ""
+    _scheduler: Optional[BackgroundScheduler] = None
+    _lock: Optional[threading.Lock] = None
 
-    def run_once(self):
-        """执行一轮整理，跳过尚有任务运行时的重复调用。"""
-        with self._state_lock:
-            if self._options is None or self._stopped.is_set():
-                return
-            options, stopped = self._options, self._stopped
-        if not self._run_lock.acquire(blocking=False):
-            logger.warning("上一轮整理尚未结束，跳过本次执行")
+    def init_plugin(self, config: dict = None) -> None:
+        """根据配置初始化插件状态与一次性立即执行任务。"""
+        self.stop_service()
+        self._enabled = False
+        self._onlyonce = False
+        self._cron = self.DEFAULT_CRON
+        self._cms_db_path = ""
+        self._watch_dir_id = ""
+
+        if not config:
             return
-        try:
-            if not stopped.is_set():
-                self._run_window(options, stopped)
-        finally:
-            self._run_lock.release()
 
-    def _run_window(self, options: Options, stopped: Event):
-        """按宿主时区处理一个窗口，配置与退出事件在本轮内保持固定。"""
-        deadline = monotonic() + RUN_TIMEOUT_SECONDS
-        timed_out = False
+        self._enabled = bool(config.get("enabled"))
+        self._onlyonce = bool(config.get("onlyonce"))
+        self._cron = str(config.get("cron") or "").strip() or self.DEFAULT_CRON
+        self._cms_db_path = str(config.get("cms_db_path") or "").strip()
+        self._watch_dir_id = str(config.get("watch_dir_id") or "").strip()
 
-        def should_stop() -> bool:
-            nonlocal timed_out
-            if timed_out or stopped.is_set():
-                return True
-            if monotonic() >= deadline:
-                timed_out = True
-                logger.warning(
-                    "任务超时时间20 分钟，已超时，停止后续整理；正在执行的请求需等待宿主返回，不保存或重试"
-                )
-                return True
-            return False
-
-        try:
-            now = datetime.now(ZoneInfo(settings.TZ)).replace(tzinfo=None)
-            start, end = time_window(now)
-            logger.info(f"开始自动整理任务，处理窗口 [{start}, {end})")
-            counts = self._process_window(
-                options,
-                should_stop,
-                start,
-                end,
-                on_record=self._log_record,
-            )
-            logger.info(
-                f"窗口 [{start}, {end}) 事件处理："
-                f"成功 {counts['success']} 条，失败 {counts['failed']} 条，跳过 {counts['skipped']} 条"
-            )
-        except Exception as error:
-            logger.error(f"本轮失败，不保存或重试：{error}")
-
-    def _process_window(
-        self,
-        options: Options,
-        stopped: Callable[[], bool],
-        start: datetime,
-        end: datetime,
-        on_record: Callable[[dict], None],
-    ) -> dict:
-        """处理单轮事件，目录查询结果或异常只在本轮内使用。"""
-        items = None
-        lookup_error = ""
-
-        def transfer(record: dict) -> tuple[bool, str]:
-            nonlocal items, lookup_error
-            if stopped():
-                return False, "任务已停止或超时，本次丢弃"
-            # 首次匹配到待整理事件时才查询网盘，查询结果或异常本轮共用。
-            if items is None:
-                items = {}
-                try:
-                    items = self._get_source_items(options, stopped)
-                except Exception as error:
-                    lookup_error = "待整理目录不可用，本次丢弃；请查看本轮目录查询错误日志"
-                    logger.error(
-                        f"查询待整理目录失败（ID={options.source_directory_id}）："
-                        f"{type(error).__name__}: {error}"
-                    )
-            if stopped():
-                return False, "任务已停止或超时，本次丢弃"
-            if lookup_error:
-                return False, lookup_error
-            fileitem = items.get(record["file_id"])
-            if not fileitem:
-                return False, "待整理目录内未找到对应文件或目录，本次丢弃"
-            # 宿主可能移动或重命名 FileItem，提交前保留原始名称。
-            record["file_name"] = (
-                getattr(fileitem, "name", None) or PurePosixPath(fileitem.path).name
-            )
-            return self._transfer_item(fileitem, stopped)
-
-        events = []
-        if not stopped():
-            # 先读取事件快照并关闭数据库，再发起可能耗时的网盘查询和整理。
-            with CmsDatabase(options.db_path) as database:
-                events = database.events_in_window(start, end)
-        return self._process_events(events, options, transfer, stopped, on_record)
-
-    @staticmethod
-    def _process_events(
-        events: list[dict],
-        options: Options,
-        transfer: Callable[[dict], tuple[bool, str]],
-        stopped: Callable[[], bool],
-        on_record: Optional[Callable[[dict], None]] = None,
-    ) -> dict:
-        """按时间倒序处理事件，仅提交直接子项，每轮去重一次。"""
-        counts = {status: 0 for status in ("success", "failed", "skipped")}
-        seen = set()
-        for event in events:
-            if stopped():
-                break
-            record = {
-                "id": event["id"],
-                "event": event["behavior_type"],
-                "file_id": "",
-                "file_name": "",
-            }
-            try:
-                item = json.loads(event["item_json"])
-                if not isinstance(item, dict):
-                    raise ValueError("item_json 必须是单个文件或目录的 JSON 对象")
-                # 跳过事件或整理异常时也保留名称与 ID。
-                file_id = record["file_id"] = str(item.get("file_id") or "")
-                if isinstance(item.get("file_name"), str):
-                    record["file_name"] = item["file_name"]
-                if str(item.get("parent_id", "")) != options.source_directory_id:
-                    status, message = "skipped", "父目录 ID 未匹配待整理目录（仅匹配直接子项）"
-                elif not file_id.isascii() or not file_id.isdigit() or file_id == "0":
-                    raise ValueError("事件缺少有效的 file_id")
-                elif file_id in seen:
-                    status, message = "skipped", "本轮已处理该文件或目录，不重复提交或重试"
-                else:
-                    # 整理失败也不在本轮重试；无效 ID 不参与去重。
-                    seen.add(file_id)
-                    success, message = transfer(record)
-                    status = "success" if success else "failed"
-                    message = (
-                        "整理完成" if success
-                        else str(message or "MoviePilot 整理失败，本次丢弃")
-                    )
-            except Exception as error:
-                status, message = "failed", f"本次丢弃：{error}"
-            counts[status] += 1
-            if on_record:
-                on_record({**record, "status": status, "message": message})
-        return counts
-
-    @staticmethod
-    def _transfer_item(
-        fileitem: FileItem, stopped: Callable[[], bool]
-    ) -> tuple[bool, str]:
-        """同步提交宿主整理，识别、目标目录与递归处理均使用宿主配置。"""
-        if stopped():
-            return False, "任务已停止或超时，本次丢弃"
-        success, message = TransferChain().do_transfer(
-            fileitem=fileitem,
-            background=False,
-            force=False,
-            continue_callback=lambda: not stopped(),
-        )
-        if stopped():
-            return False, "任务停止或超时时整理可能尚未完成，不保存或重试"
-        return bool(success), str(message or "")
-
-    @staticmethod
-    def _get_source_items(
-        options: Options, stopped: Callable[[], bool] = lambda: False
-    ) -> dict[str, FileItem]:
-        """匹配待整理目录 ID，每轮只查询一次直接子项。"""
-        chain = StorageChain()
-        checked, matches, errors = set(), [], []
-        for config in DirectoryHelper().get_download_dirs():
-            if stopped():
-                return {}
-            if config.storage not in {"u115", "115网盘Plus"} or not config.monitor_type:
-                continue
-            try:
-                path = _cloud_path(config.download_path)
-                key = (config.storage, path)
-                # 不同媒体分类可能共用同一个资源目录。
-                if key in checked:
-                    continue
-                checked.add(key)
-                directory = chain.get_file_item(storage=config.storage, path=Path(path))
-                if (
-                    not directory
-                    or str(directory.fileid) != options.source_directory_id
-                ):
-                    continue
-                if directory.type != "dir" or _cloud_path(directory.path) != path:
-                    raise ValueError("宿主资源目录类型或路径不一致")
-                matches.append((config.storage, path, directory))
-            except Exception as error:
-                errors.append(
-                    f"{config.storage} 路径 {config.download_path!r}："
-                    f"{type(error).__name__}: {error}"
-                )
-        if not matches:
-            detail = f"：{'；'.join(errors)}" if errors else ""
-            raise ValueError("未找到待整理目录 ID 对应的已启用 115 资源目录" + detail)
-        if len(matches) != 1:
-            paths = "；".join(
-                f"{storage} {path}" for storage, path, _directory in matches
-            )
-            raise ValueError(f"待整理目录来源不唯一：{paths}")
-        _storage, path, directory = matches[0]
-        if stopped():
-            return {}
-        items = chain.list_files(directory, recursion=False)
-        if items is None:
-            raise ValueError("网盘待整理目录查询失败，本轮丢弃")
-        result = {}
-        for item in items:
-            if stopped():
-                break
-            try:
-                if str(item.parent_fileid) != options.source_directory_id:
-                    continue
-                if str(PurePosixPath(_cloud_path(item.path)).parent) != path:
-                    continue
-                result[str(item.fileid)] = item
-            except (AttributeError, TypeError, ValueError) as error:
-                name = (
-                    getattr(item, "name", None)
-                    or getattr(item, "path", None)
-                    or "未提供名称"
-                )
-                logger.warning(
-                    f"跳过异常网盘子项 {name!r}（ID={getattr(item, 'fileid', '')}）：{error}"
-                )
-        return result
-
-    def _log_record(self, row: dict):
-        """记录整理结果，优先展示网盘中的原始名称。"""
-        status = {"success": "成功", "failed": "失败", "skipped": "跳过"}[row["status"]]
-        file_name = row.get("file_name") or (
-            f"未提供名称，ID={row['file_id']}" if row["file_id"] else "未提供名称"
-        )
-        message = f"[{status}] {file_name}：{row['message']}（事件 {row['id']}）"
-        if row["status"] == "failed":
-            logger.warning(message)
-        else:
-            logger.info(message)
+        if self._onlyonce:
+            self._schedule_once()
+            self._onlyonce = False
+            self.update_config(self._current_config())
 
     def get_state(self) -> bool:
-        """返回插件是否启用且配置有效。"""
-        with self._state_lock:
-            return self._options is not None and not self._stopped.is_set()
+        """返回插件当前启用状态。"""
+        return self._enabled
 
     @staticmethod
-    def get_command() -> list[dict[str, Any]]:
-        """注册远程命令。"""
-        return []
+    def get_command() -> List[Dict[str, Any]]:
+        pass
 
-    def get_api(self) -> list[dict[str, Any]]:
-        """注册插件 API。"""
-        return []
+    def get_api(self) -> List[Dict[str, Any]]:
+        pass
 
-    def get_service(self) -> list[dict[str, Any]]:
-        """注册自动整理定时服务。"""
+    def get_service(self) -> List[Dict[str, Any]]:
+        """注册插件定时整理服务。"""
         if not self.get_state():
             return []
+
+        cron_expr = self._cron or self.DEFAULT_CRON
+        try:
+            trigger = CronTrigger.from_crontab(cron_expr)
+        except Exception as err:
+            logger.warning(
+                f"【{self.plugin_name}】Cron 表达式 {cron_expr!r} 无效（{err}），"
+                f"回退默认表达式：{self.DEFAULT_CRON}"
+            )
+            trigger = CronTrigger.from_crontab(self.DEFAULT_CRON)
+
         return [
             {
-                "id": "CMS115Organizer.Organize",
-                "name": self.plugin_name,
-                "trigger": CronTrigger.from_crontab(DEFAULT_CRON, timezone=settings.TZ),
-                "func": self.run_once,
+                "id": f"{self.__class__.__name__}.Organize",
+                "name": f"{self.plugin_name}定时整理",
+                "trigger": trigger,
+                "func": self.run_organize,
                 "kwargs": {},
             }
         ]
 
-    def get_form(self) -> tuple[list[dict], dict]:
-        """拼装配置页面，返回页面结构和默认配置。"""
-
-        def column(component: str, props: dict, md: int = 12) -> dict:
-            return {
-                "component": "VCol",
-                "props": {"cols": 12, "md": md},
-                "content": [{"component": component, "props": props}],
-            }
-
-        rows = [
-            [column("VSwitch", {"model": "enabled", "label": "启用插件"})],
-            [
-                column(
-                    "VTextField",
-                    {
-                        "model": "db_path",
-                        "label": "CMS 数据库路径",
-                        "placeholder": "/cms/config/cms-online.db",
-                    },
-                ),
-                column(
-                    "VTextField",
-                    {
-                        "model": "source_directory_id",
-                        "label": "待整理目录 ID",
-                    },
-                ),
-            ],
-        ]
+    def get_form(self) -> Tuple[Optional[List[dict]], Dict[str, Any]]:
+        """返回 Vuetify JSON 配置表单与默认配置模型。"""
         return [
             {
                 "component": "VForm",
-                "content": [{"component": "VRow", "content": row} for row in rows],
+                "content": [
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "enabled",
+                                            "label": "启用插件",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSwitch",
+                                        "props": {
+                                            "model": "onlyonce",
+                                            "label": "立即运行一次",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VCronField",
+                                        "props": {
+                                            "model": "cron",
+                                            "label": "执行周期",
+                                            "placeholder": self.DEFAULT_CRON,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "cms_db_path",
+                                            "label": "CMS 数据库位置",
+                                            "placeholder": "/cms/config/cms-online.db",
+                                            "persistentHint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "watch_dir_id",
+                                            "label": "115 待整理目录 ID",
+                                            "persistentHint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                ],
             }
-        ], dict(DEFAULTS)
+        ], {
+            "enabled": False,
+            "onlyonce": False,
+            "cron": self.DEFAULT_CRON,
+            "cms_db_path": "",
+            "watch_dir_id": "",
+        }
 
-    def get_page(self) -> None:
-        """插件不提供数据页面。"""
-        return None
+    def get_page(self) -> List[dict]:
+        pass
 
-    def stop_service(self):
-        """通知当前任务停止，公共服务的调度器由宿主管理。"""
-        with self._state_lock:
-            self._stopped.set()
+    def stop_service(self) -> None:
+        """停止插件内部调度器并释放资源。"""
+        try:
+            if self._scheduler:
+                self._scheduler.remove_all_jobs()
+                if self._scheduler.running:
+                    self._scheduler.shutdown()
+                self._scheduler = None
+        except Exception as err:
+            logger.error(f"【{self.plugin_name}】停止后台服务失败：{err}")
 
+    def run_organize(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """执行一次半小时窗口的 CMS 记录扫描与 115 待整理目录整理任务。"""
+        lock = self._get_lock()
+        if not lock.acquire(blocking=False):
+            logger.warning(f"【{self.plugin_name}】上一次整理任务仍在运行，跳过本次触发")
+            return {"status": "busy"}
 
-def time_window(now: Optional[datetime] = None) -> tuple[datetime, datetime]:
-    """返回截至最近一次 :25/:55 调度点的半小时窗口 [start, end)。"""
-    now = now if now is not None else datetime.now()
-    elapsed_minutes = (now.minute - 25) % 30
-    end = now.replace(second=0, microsecond=0) - timedelta(minutes=elapsed_minutes)
-    return end - timedelta(minutes=30), end
+        try:
+            return self._execute_organize(now=now)
+        finally:
+            lock.release()
 
+    def _get_lock(self) -> threading.Lock:
+        """延迟获取实例级互斥锁，避免绕过 __init__ 初始化时锁缺失。"""
+        if self._lock is None:
+            self._lock = threading.Lock()
+        return self._lock
 
-@dataclass(frozen=True)
-class Options:
-    """经过校验的插件配置。"""
+    def _current_config(self) -> Dict[str, Any]:
+        """构造当前插件配置字典快照。"""
+        return {
+            "enabled": self._enabled,
+            "onlyonce": self._onlyonce,
+            "cron": self._cron,
+            "cms_db_path": self._cms_db_path,
+            "watch_dir_id": self._watch_dir_id,
+        }
 
-    db_path: Path
-    source_directory_id: str
+    def _schedule_once(self) -> None:
+        """调度一次性立即执行的后台任务。"""
+        self._scheduler = BackgroundScheduler(timezone=settings.TZ)
+        run_date = datetime.now(tz=pytz.timezone(settings.TZ)) + timedelta(seconds=3)
+        logger.info(f"【{self.plugin_name}】已触发立即运行一次，预计 3 秒后执行")
+        self._scheduler.add_job(
+            func=self.run_organize,
+            trigger="date",
+            run_date=run_date,
+            id=f"{self.__class__.__name__}.Once",
+            name=f"{self.plugin_name}立即整理",
+        )
+        if self._scheduler.get_jobs():
+            self._scheduler.start()
+
+    def _execute_organize(self, now: Optional[datetime] = None) -> Dict[str, Any]:
+        """执行核心整理流程并返回本次运行统计摘要。"""
+        window_end = self._normalize_datetime(now) if now else datetime.now()
+        window_start = window_end - timedelta(minutes=self.WINDOW_MINUTES)
+        summary: Dict[str, Any] = {
+            "status": "ok",
+            "run_time": window_end.strftime("%Y-%m-%d %H:%M:%S"),
+            "window": (
+                f"{window_start.strftime('%H:%M:%S')} ~ "
+                f"{window_end.strftime('%H:%M:%S')}"
+            ),
+            "total_rows": 0,
+            "dedup_count": 0,
+            "candidates": 0,
+            "submitted": 0,
+            "skipped": 0,
+            "failed": 0,
+        }
+
+        if not self._cms_db_path or not self._watch_dir_id:
+            logger.warning(
+                f"【{self.plugin_name}】配置不完整，请设置 CMS 数据库位置与 115 待整理目录 ID"
+            )
+            summary["status"] = "invalid_config"
+            return summary
+
+        db_path = Path(self._cms_db_path)
+        if not db_path.is_file():
+            logger.error(f"【{self.plugin_name}】CMS 数据库文件不存在：{db_path}")
+            summary["status"] = "db_not_found"
+            return summary
+
+        try:
+            rows = self._read_window_rows(db_path, window_start, window_end)
+        except sqlite3.Error as err:
+            logger.error(f"【{self.plugin_name}】读取 CMS 数据库失败：{err}")
+            summary["status"] = "db_error"
+            return summary
+
+        summary["total_rows"] = len(rows)
+        if not rows:
+            logger.info(
+                f"【{self.plugin_name}】窗口 {window_start:%Y-%m-%d %H:%M:%S} ~ "
+                f"{window_end:%Y-%m-%d %H:%M:%S} 内无 CMS 记录"
+            )
+            return summary
+
+        dedup_records = self._deduplicate_records(rows, window_start, window_end)
+        summary["dedup_count"] = len(dedup_records)
+
+        candidates, skipped = self._filter_records(dedup_records, self._watch_dir_id)
+        summary["candidates"] = len(candidates)
+        summary["skipped"] = len(skipped)
+
+        if not candidates:
+            logger.info(
+                f"【{self.plugin_name}】本次扫描读取 {summary['total_rows']} 条，"
+                f"去重后 {summary['dedup_count']} 条，跳过 {summary['skipped']} 条，无待整理条目"
+            )
+            return summary
+
+        storage_chain = StorageChain()
+        watch_dir_item = self._resolve_watch_dir_item(storage_chain, self._watch_dir_id)
+        entries_by_id = self._list_watch_dir_entries(storage_chain, watch_dir_item)
+
+        transfer_chain = TransferChain()
+        for record in candidates:
+            file_id = str(record.get("file_id") or "").strip()
+            file_name = str(record.get("file_name") or file_id)
+            entry = entries_by_id.get(file_id)
+            if not entry:
+                logger.info(
+                    f"【{self.plugin_name}】跳过文件：{file_name}"
+                    f"（原因：在 115 待整理目录 {self._watch_dir_id} 中未找到 file_id={file_id}）"
+                )
+                summary["skipped"] += 1
+                continue
+
+            try:
+                transfer_chain.do_transfer(fileitem=entry)
+                summary["submitted"] += 1
+                logger.info(
+                    f"【{self.plugin_name}】已提交 MoviePilot 整理：{file_name}"
+                    f"（file_id={file_id}, type={entry.type}, path={entry.path}）"
+                )
+            except Exception as err:
+                summary["failed"] += 1
+                logger.error(
+                    f"【{self.plugin_name}】提交 MoviePilot 整理失败：{file_name}"
+                    f"（file_id={file_id}），错误：{err}"
+                )
+
+        logger.info(
+            f"【{self.plugin_name}】本次整理完成：读取 {summary['total_rows']} 条，"
+            f"去重 {summary['dedup_count']} 条，提交 {summary['submitted']} 条，"
+            f"跳过 {summary['skipped']} 条，失败 {summary['failed']} 条"
+        )
+        return summary
+
+    def _read_window_rows(
+        self, db_path: Path, window_start: datetime, window_end: datetime
+    ) -> List[Tuple[Any, Any]]:
+        """以只读方式从 lift_list 表读取时间窗口内的 item_json 与 create_time 字段。"""
+        query_start = (window_start - timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S")
+        query_end = (window_end + timedelta(seconds=1)).strftime("%Y-%m-%d %H:%M:%S.%f")
+        sql = (
+            "SELECT item_json, create_time FROM lift_list "
+            "WHERE create_time >= ? AND create_time <= ?"
+        )
+        conn = self._open_sqlite_readonly(db_path)
+        try:
+            cursor = conn.execute(sql, (query_start, query_end))
+            return cursor.fetchall()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
+        """优先使用 SQLite 只读 URI 模式打开数据库，避免影响 CMS 写入。"""
+        uri = f"file:{quote(str(db_path))}?mode=ro"
+        try:
+            return sqlite3.connect(uri, uri=True, timeout=10)
+        except sqlite3.OperationalError:
+            return sqlite3.connect(str(db_path), timeout=10)
+
+    def _deduplicate_records(
+        self,
+        rows: List[Tuple[Any, Any]],
+        window_start: datetime,
+        window_end: datetime,
+    ) -> List[Dict[str, Any]]:
+        """解析记录并按 item_json.file_id 去重，保留最新 item_json.update_time_str 的记录。"""
+        latest_by_file_id: Dict[str, Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
+
+        for row_idx, (raw_item_json, raw_create_time) in enumerate(rows):
+            create_dt = self._parse_datetime(raw_create_time)
+            if create_dt is None:
+                logger.warning(
+                    f"【{self.plugin_name}】忽略无法解析 create_time 的记录：{raw_create_time!r}"
+                )
+                continue
+            if not (window_start <= create_dt <= window_end):
+                continue
+
+            item = self._parse_item_json(raw_item_json)
+            if not item:
+                continue
+
+            file_id = str(item.get("file_id") or "").strip()
+            if not file_id:
+                file_name = str(item.get("file_name") or "未知文件")
+                logger.info(
+                    f"【{self.plugin_name}】跳过文件：{file_name}（原因：缺少 item_json.file_id）"
+                )
+                continue
+
+            sort_key = self._build_dedup_sort_key(item, create_dt, row_idx)
+            existing = latest_by_file_id.get(file_id)
+            if existing is None or sort_key >= existing[0]:
+                latest_by_file_id[file_id] = (sort_key, item)
+
+        ordered = sorted(latest_by_file_id.values(), key=lambda pair: pair[0])
+        return [item for _, item in ordered]
+
+    def _filter_records(
+        self, records: List[Dict[str, Any]], watch_dir_id: str
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """按 behavior_type 与 parent_id 过滤去重后的记录，并对跳过文件记录日志。"""
+        expected_dir_id = str(watch_dir_id).strip()
+        candidates: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+
+        for item in records:
+            file_id = str(item.get("file_id") or "").strip()
+            file_name = str(item.get("file_name") or file_id or "未知文件")
+            behavior_type = str(item.get("behavior_type") or "").strip()
+            parent_id = str(item.get("parent_id") or "").strip()
+
+            if behavior_type == "delete_file":
+                logger.info(
+                    f"【{self.plugin_name}】跳过文件：{file_name}"
+                    f"（原因：behavior_type 为 delete_file，file_id={file_id}）"
+                )
+                skipped.append(item)
+                continue
+
+            if parent_id != expected_dir_id:
+                logger.info(
+                    f"【{self.plugin_name}】跳过文件：{file_name}"
+                    f"（原因：parent_id={parent_id} 与待整理目录 ID={expected_dir_id} 不一致，"
+                    f"file_id={file_id}）"
+                )
+                skipped.append(item)
+                continue
+
+            candidates.append(item)
+
+        return candidates, skipped
+
+    def _resolve_watch_dir_item(
+        self, storage_chain: StorageChain, watch_dir_id: str
+    ) -> FileItem:
+        """优先从 MoviePilot 目录设置匹配 115 待整理目录真实路径，未匹配时回退按 ID 构造目录项。"""
+        expected_dir_id = str(watch_dir_id).strip()
+        candidate_dirs = self._collect_115_configured_dirs()
+
+        for storage_name, dir_path in candidate_dirs:
+            try:
+                item = storage_chain.get_file_item(
+                    storage=storage_name, path=Path(dir_path)
+                )
+            except Exception as err:
+                logger.debug(
+                    f"【{self.plugin_name}】探测 115 目录 {storage_name}:{dir_path} 失败：{err}"
+                )
+                continue
+
+            if item and str(item.fileid or "").strip() == expected_dir_id:
+                logger.info(
+                    f"【{self.plugin_name}】已匹配 MoviePilot 115 目录配置："
+                    f"{storage_name}:{item.path}（file_id={expected_dir_id}）"
+                )
+                return item
+
+        logger.warning(
+            f"【{self.plugin_name}】未在 MoviePilot 目录设置中匹配到 115 待整理目录 ID={expected_dir_id}，"
+            f"回退按目录 ID 直接列举（存储：{self.DEFAULT_STORAGE}）"
+        )
+        return FileItem(
+            storage=self.DEFAULT_STORAGE,
+            type="dir",
+            fileid=expected_dir_id,
+            path=f"/{expected_dir_id}/",
+            name=expected_dir_id,
+            basename=expected_dir_id,
+        )
+
+    def _collect_115_configured_dirs(self) -> List[Tuple[str, str]]:
+        """收集 MoviePilot 目录设置中与 115 相关的待整理源目录候选列表。"""
+        try:
+            dirs = DirectoryHelper().get_dirs() or []
+        except Exception as err:
+            logger.debug(f"【{self.plugin_name}】读取 MoviePilot 目录设置失败：{err}")
+            return []
+
+        primary: List[Tuple[str, str]] = []
+        secondary: List[Tuple[str, str]] = []
+        seen = set()
+
+        for dir_conf in dirs:
+            storage_name = str(getattr(dir_conf, "storage", "") or "").strip()
+            download_path = str(getattr(dir_conf, "download_path", "") or "").strip()
+            if not storage_name or not download_path:
+                continue
+
+            key = (storage_name, download_path)
+            if key in seen:
+                continue
+
+            if storage_name == self.DEFAULT_STORAGE:
+                seen.add(key)
+                primary.append(key)
+            elif "115" in storage_name.lower():
+                seen.add(key)
+                secondary.append(key)
+
+        return primary + secondary
+
+    def _list_watch_dir_entries(
+        self, storage_chain: StorageChain, watch_dir_item: FileItem
+    ) -> Dict[str, FileItem]:
+        """列举 115 待整理目录下的直接子条目并按 fileid 建立索引。"""
+        try:
+            entries = storage_chain.list_files(watch_dir_item, recursion=False) or []
+        except Exception as err:
+            logger.error(
+                f"【{self.plugin_name}】列举 115 待整理目录失败"
+                f"（storage={watch_dir_item.storage}, fileid={watch_dir_item.fileid}, "
+                f"path={watch_dir_item.path}）：{err}"
+            )
+            return {}
+
+        entries_by_id: Dict[str, FileItem] = {}
+        for entry in entries:
+            entry_id = str(getattr(entry, "fileid", "") or "").strip()
+            if entry_id:
+                entries_by_id[entry_id] = entry
+        return entries_by_id
+
+    def _parse_item_json(self, raw_item_json: Any) -> Optional[Dict[str, Any]]:
+        """将数据库中的 item_json 解析为字典对象。"""
+        if isinstance(raw_item_json, dict):
+            return raw_item_json
+        if not isinstance(raw_item_json, str) or not raw_item_json.strip():
+            logger.warning(f"【{self.plugin_name}】忽略空的 item_json 记录")
+            return None
+        try:
+            parsed = json.loads(raw_item_json)
+        except json.JSONDecodeError as err:
+            logger.warning(f"【{self.plugin_name}】解析 item_json 失败：{err}")
+            return None
+        if not isinstance(parsed, dict):
+            logger.warning(f"【{self.plugin_name}】忽略非 JSON 对象的 item_json 记录")
+            return None
+        return parsed
 
     @classmethod
-    def from_config(cls, config: dict) -> "Options":
-        """校验已存在的数据库路径和待整理目录 ID。"""
-        raw_path = str(config.get("db_path") or "").strip()
-        db_path = Path(raw_path).expanduser()
-        if not db_path.is_absolute() or not db_path.is_file():
-            raise ValueError(
-                f"CMS 数据库路径无效，须为已存在文件的绝对路径：{raw_path!r}"
-            )
-        directory_id = str(config.get("source_directory_id") or "").strip()
-        if not directory_id.isascii() or not directory_id.isdigit():
-            raise ValueError(f"待整理目录 ID 须为数字：{directory_id!r}")
-        return cls(db_path=db_path.resolve(), source_directory_id=directory_id)
-
-
-class CmsDatabase:
-    """使用只读 SQLite 连接，兼容 CMS 正在写入的 WAL 数据。"""
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.connection: Optional[sqlite3.Connection] = None
-
-    def __enter__(self) -> "CmsDatabase":
+    def _build_dedup_sort_key(
+        cls, item: Dict[str, Any], create_dt: datetime, row_idx: int
+    ) -> Tuple[datetime, str, int, datetime, int]:
+        """构造按 item_json.update_time_str 取最新记录的比较键。"""
+        update_time_str = str(item.get("update_time_str") or "").strip()
+        update_dt = cls._parse_datetime(update_time_str) or datetime.min
+        raw_update_ts = item.get("update_time")
         try:
-            self.connection = sqlite3.connect(
-                self.path.as_uri() + "?mode=ro", uri=True, timeout=5
-            )
-            self.connection.row_factory = sqlite3.Row
-            self.connection.execute("PRAGMA query_only = ON")
-            columns = {
-                row[1]
-                for row in self.connection.execute("PRAGMA table_info(lift_list)")
-            }
-            missing = {"id", "behavior_type", "item_json", "create_time"} - columns
-            if missing:
-                raise ValueError(
-                    f"CMS 数据库 {self.path} 的 lift_list 缺少字段：{', '.join(sorted(missing))}"
-                )
-        except Exception as error:
-            # __enter__ 失败时不会调用 __exit__，需主动释放已打开的连接。
-            if self.connection is not None:
-                self.connection.close()
-                self.connection = None
-            if isinstance(error, sqlite3.DatabaseError):
-                raise type(error)(
-                    f"无法读取 CMS 数据库 {self.path}：{error}"
-                ) from error
-            raise
-        return self
+            update_ts = int(raw_update_ts) if raw_update_ts is not None else 0
+        except (TypeError, ValueError):
+            update_ts = 0
+        return (update_dt, update_time_str, update_ts, create_dt, row_idx)
 
-    def __exit__(self, *_args) -> None:
-        self.connection.close()
-        self.connection = None
+    @classmethod
+    def _parse_datetime(cls, value: Any) -> Optional[datetime]:
+        """将 SQLite 或 JSON 中的时间值解析为本地 naive datetime。"""
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            return cls._normalize_datetime(value)
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            return cls._normalize_datetime(datetime.fromisoformat(text.replace("Z", "+00:00")))
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+            try:
+                return datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+        return None
 
-    def events_in_window(self, start: datetime, end: datetime) -> list[dict]:
-        """按时间倒序读取 [start, end)，在整理前关闭查询游标。"""
-        with closing(
-            self.connection.execute(
-                "SELECT id, behavior_type, item_json FROM lift_list "
-                "WHERE create_time >= ? AND create_time < ? ORDER BY create_time DESC, id DESC",
-                (start.isoformat(sep=" "), end.isoformat(sep=" ")),
-            )
-        ) as rows:
-            return [dict(row) for row in rows]
-
-
-def _cloud_path(value: str) -> str:
-    """校验宿主返回的绝对网盘路径。"""
-    if (
-        not isinstance(value, str)
-        or not value.startswith("/")
-        or "\x00" in value
-        or "\\" in value
-        or ".." in value.split("/")
-    ):
-        raise ValueError(f"宿主网盘路径无效：{value!r}")
-    return str(PurePosixPath(value))
+    @staticmethod
+    def _normalize_datetime(value: datetime) -> datetime:
+        """统一将时间对象规范化为 naive datetime 以便窗口比较。"""
+        if value.tzinfo is not None:
+            return value.replace(tzinfo=None)
+        return value
