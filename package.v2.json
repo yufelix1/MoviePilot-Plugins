@@ -23,15 +23,16 @@
   },
   "AB115Helper": {
     "name": "AB115助手",
-    "description": "基于 AutoBangumi 的 organized-records 插件，联动 MoviePilot 自动化管理 115 网盘。",
+    "description": "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。",
     "labels": "AutoBangumi,115",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "icon": "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png",
     "author": "yufelix",
     "level": 1,
     "system_version": ">=2.12.0,<3",
     "release": true,
     "history": {
+      "v1.0.2": "优化插件",
       "v1.0.1": "重命名为 AB115Helper",
       "v1.0.0": "首次发布"
     }

@@ -18,9 +18,9 @@ from app.schemas import FileItem
 
 class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
-    plugin_desc = "基于 AutoBangumi 的 organized-records 插件，联动 MoviePilot 自动化管理 115 网盘。"
+    plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
