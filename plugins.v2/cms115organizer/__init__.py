@@ -159,7 +159,7 @@ class CMS115Organizer(_PluginBase):
                                         "component": "VTextField",
                                         "props": {
                                             "model": "cms_db_path",
-                                            "label": "CMS 数据库位置",
+                                            "label": "CMS 数据库路径",
                                             "placeholder": "/cms/config/cms-online.db",
                                             "persistentHint": True,
                                         },

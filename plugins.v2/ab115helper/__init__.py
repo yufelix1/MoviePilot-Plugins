@@ -15,21 +15,21 @@ from app.plugins import _PluginBase
 from app.schemas import FileItem
 
 
-class AB115Organizer(_PluginBase):
+class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
-    plugin_desc = "AutoBangumi插件organized-records联动MoviePilot。",
+    plugin_desc = "基于 AutoBangumi 的 organized-records 插件，联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_author = "yufelix"
-    plugin_config_prefix = "ab115organizer_"
+    plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
     plugin_order = 51
     auth_level = 1
 
     # 定时任务 Cron 表达式（代码常量，按需直接修改代码调整定时周期）
-    SCHEDULE_CRON: str = "*/10 * * * *"
+    SCHEDULE_CRON: str = "5,35 * * * *"
     # 单次定时任务最多读取的待处理记录数
-    BATCH_SIZE: int = 10
+    BATCH_SIZE: int = 20
     # 默认 115 存储标识
     DEFAULT_STORAGE: str = "u115"
     # 待处理记录数据表名
@@ -156,7 +156,7 @@ class AB115Organizer(_PluginBase):
                                         "props": {
                                             "model": "db_path",
                                             "label": "数据库路径",
-                                            "placeholder": "/path/to/data.db",
+                                            "placeholder": "/organized-records/data.db",
                                             "persistentHint": True,
                                         },
                                     }
@@ -171,7 +171,6 @@ class AB115Organizer(_PluginBase):
                                         "props": {
                                             "model": "upload_dir",
                                             "label": "115 上传目录",
-                                            "placeholder": "/Bangumi",
                                             "hint": "MoviePilot 115 网盘目标目录路径，上传时保留映射后的相对子目录",
                                             "persistentHint": True,
                                         },
