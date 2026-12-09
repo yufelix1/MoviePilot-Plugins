@@ -23,7 +23,7 @@ class CMS115Organizer(_PluginBase):
     plugin_name = "CMS115自动整理"
     plugin_desc = "基于 CMS 同步事件，自动识别并整理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png"
-    plugin_version = "1.0.8"
+    plugin_version = "1.0.9"
     plugin_author = "yufelix"
     author_url = "https://github.com/yufelix1"
     plugin_config_prefix = "cms115organizer_"
@@ -210,7 +210,7 @@ class CMS115Organizer(_PluginBase):
         """按当前 Cron 调度窗口执行一次 CMS 记录扫描与 115 待整理目录整理任务。"""
         lock = self._get_lock()
         if not lock.acquire(blocking=False):
-            logger.warning("上一次整理任务仍在运行，跳过本次触发")
+            logger.warning("整理任务跳过：上一次任务仍在运行")
             return {"status": "busy"}
 
         try:
@@ -226,8 +226,8 @@ class CMS115Organizer(_PluginBase):
             return CronTrigger.from_crontab(cron_expr, **kwargs)
         except Exception as err:
             logger.warning(
-                f"Cron 表达式 {cron_expr!r} 无效（{err}），"
-                f"回退默认表达式：{self.DEFAULT_CRON}"
+                f"Cron 表达式无效：{cron_expr!r}（原因：{err}），"
+                f"已回退默认表达式 {self.DEFAULT_CRON}"
             )
             return CronTrigger.from_crontab(self.DEFAULT_CRON, **kwargs)
 
@@ -242,8 +242,8 @@ class CMS115Organizer(_PluginBase):
         )
         if window_start is None:
             logger.warning(
-                f"无法根据 Cron 表达式 {self._cron!r} 推算上一调度点，"
-                f"回退默认 {self.FALLBACK_WINDOW_MINUTES} 分钟窗口"
+                f"无法推算上一调度点：Cron 表达式 {self._cron!r}，"
+                f"已回退为最近 {self.FALLBACK_WINDOW_MINUTES} 分钟窗口"
             )
             window_start = window_end - timedelta(
                 minutes=self.FALLBACK_WINDOW_MINUTES
@@ -313,7 +313,7 @@ class CMS115Organizer(_PluginBase):
         """调度一次性立即执行的后台任务。"""
         self._scheduler = BackgroundScheduler(timezone=settings.TZ)
         run_date = datetime.now(tz=pytz.timezone(settings.TZ)) + timedelta(seconds=3)
-        logger.info("已触发立即运行一次，预计 3 秒后执行")
+        logger.info("立即运行一次：已安排在 3 秒后执行")
         self._scheduler.add_job(
             func=self.run_organize,
             trigger="date",
@@ -342,27 +342,27 @@ class CMS115Organizer(_PluginBase):
 
         if not self._cms_db_path or not self._watch_dir_id:
             logger.warning(
-                "配置不完整，请设置 CMS 数据库位置与 115 待整理目录 ID"
+                "整理任务跳过：配置不完整，请设置 CMS 数据库路径与 115 待整理目录 ID"
             )
             summary["status"] = "invalid_config"
             return summary
 
         db_path = Path(self._cms_db_path)
         if not db_path.is_file():
-            logger.error(f"CMS 数据库文件不存在：{db_path}")
+            logger.error(f"整理任务中止：CMS 数据库文件不存在（{db_path}）")
             summary["status"] = "db_not_found"
             return summary
 
         try:
             rows = self._read_window_rows(db_path, window_start, window_end)
         except sqlite3.Error as err:
-            logger.error(f"读取 CMS 数据库失败：{err}")
+            logger.error(f"整理任务中止：读取 CMS 数据库失败（{err}）")
             summary["status"] = "db_error"
             return summary
 
         summary["total_rows"] = len(rows)
         if not rows:
-            logger.info(f"扫描窗口 {window_text}：无 CMS 记录")
+            logger.info(f"整理任务结束：扫描窗口 {window_text}，无 CMS 记录")
             return summary
 
         dedup_records = self._deduplicate_records(rows, window_start, window_end)
@@ -373,46 +373,44 @@ class CMS115Organizer(_PluginBase):
         )
         summary["candidates"] = len(candidates)
         summary["skipped"] = len(skipped)
-        filter_skip_detail = self._format_skip_breakdown(skip_counts)
+        scan_text = (
+            f"扫描窗口 {window_text}，读取 {summary['total_rows']} 条，"
+            f"去重后 {summary['dedup_count']} 条，"
+            f"跳过 {summary['skipped']} 条{self._format_skip_breakdown(skip_counts)}"
+        )
 
         if not candidates:
-            logger.info(
-                f"扫描窗口 {window_text}：读取 {summary['total_rows']} 条，"
-                f"去重 {summary['dedup_count']} 条，跳过 {summary['skipped']} 条"
-                f"{filter_skip_detail}，无待整理条目"
-            )
+            logger.info(f"整理任务结束：{scan_text}，无待整理条目")
             return summary
 
-        logger.info(
-            f"扫描窗口 {window_text}：读取 {summary['total_rows']} 条，"
-            f"去重 {summary['dedup_count']} 条，跳过 {summary['skipped']} 条"
-            f"{filter_skip_detail}，待整理 {summary['candidates']} 条"
-        )
+        logger.info(f"整理任务开始：{scan_text}，待整理 {summary['candidates']} 条")
 
         storage_chain = StorageChain()
         watch_dir_item = self._resolve_watch_dir_item(storage_chain, self._watch_dir_id)
         entries_by_id = self._list_watch_dir_entries(storage_chain, watch_dir_item)
 
         transfer_chain = TransferChain()
-        for record in candidates:
+        total_candidates = len(candidates)
+        for idx, record in enumerate(candidates, start=1):
+            progress = f"[{idx}/{total_candidates}]"
             file_id = str(record.get("file_id") or "").strip()
             file_name = str(record.get("file_name") or file_id)
             entry = entries_by_id.get(file_id)
             if not entry:
                 logger.warning(
-                    f"跳过未找到项：{file_name}"
-                    f"（115 目录 {watch_dir_item.path} 中不存在，file_id={file_id}）"
+                    f"跳过 {progress}：{file_name}"
+                    f"（原因：115 待整理目录 {watch_dir_item.path} 中未找到，file_id={file_id}）"
                 )
                 skip_counts["not_found"] = skip_counts.get("not_found", 0) + 1
                 summary["skipped"] += 1
                 continue
 
-            type_label = "目录" if entry.type == "dir" else "文件"
             target_display = entry.path or file_name
-            logger.info(f"提交整理 [{type_label}]：{target_display}")
+            type_label = "目录" if entry.type == "dir" else "文件"
+            logger.info(f"提交整理 {progress}：{target_display}（{type_label}）")
             logger.debug(
-                f"提交整理详情：file_name={file_name}, file_id={file_id}, "
-                f"type={entry.type}, path={entry.path}"
+                f"提交整理详情 {progress}：file_id={file_id}, type={entry.type}, "
+                f"storage={entry.storage}"
             )
             try:
                 transfer_chain.do_transfer(fileitem=entry)
@@ -420,14 +418,12 @@ class CMS115Organizer(_PluginBase):
             except Exception as err:
                 summary["failed"] += 1
                 logger.error(
-                    f"提交整理失败 [{type_label}]：{target_display}"
-                    f"（file_id={file_id}），错误：{err}"
+                    f"整理失败 {progress}：{target_display}（原因：{err}，file_id={file_id}）"
                 )
 
-        final_skip_detail = self._format_skip_breakdown(skip_counts)
         logger.info(
-            f"整理完成：提交 {summary['submitted']} 条，"
-            f"跳过 {summary['skipped']} 条{final_skip_detail}，"
+            f"整理任务结束：提交 {summary['submitted']} 条，"
+            f"跳过 {summary['skipped']} 条{self._format_skip_breakdown(skip_counts)}，"
             f"失败 {summary['failed']} 条"
         )
         return summary
@@ -471,7 +467,7 @@ class CMS115Organizer(_PluginBase):
             create_dt = self._parse_datetime(raw_create_time)
             if create_dt is None:
                 logger.warning(
-                    f"忽略无法解析 create_time 的记录：{raw_create_time!r}"
+                    f"CMS 记录已忽略：{raw_create_time!r}（原因：create_time 无法解析）"
                 )
                 continue
             if not (window_start <= create_dt <= window_end):
@@ -484,9 +480,7 @@ class CMS115Organizer(_PluginBase):
             file_id = str(item.get("file_id") or "").strip()
             if not file_id:
                 file_name = str(item.get("file_name") or "未知文件")
-                logger.debug(
-                    f"跳过记录：{file_name}（原因：缺少 item_json.file_id）"
-                )
+                logger.debug(f"CMS 记录已忽略：{file_name}（原因：缺少 file_id）")
                 continue
 
             sort_key = self._build_dedup_sort_key(item, create_dt, row_idx)
@@ -516,17 +510,15 @@ class CMS115Organizer(_PluginBase):
             parent_id = str(item.get("parent_id") or "").strip()
 
             if behavior_type == "delete_file":
-                logger.debug(
-                    f"跳过文件：{file_name}（原因：删除事件，file_id={file_id}）"
-                )
+                logger.debug(f"跳过：{file_name}（原因：删除事件，file_id={file_id}）")
                 skip_counts["delete_file"] += 1
                 skipped.append(item)
                 continue
 
             if parent_id != expected_dir_id:
                 logger.debug(
-                    f"跳过文件：{file_name}"
-                    f"（原因：非目标目录 parent_id={parent_id}，file_id={file_id}）"
+                    f"跳过：{file_name}"
+                    f"（原因：不在待整理目录，parent_id={parent_id}，file_id={file_id}）"
                 )
                 skip_counts["parent_mismatch"] += 1
                 skipped.append(item)
@@ -549,21 +541,18 @@ class CMS115Organizer(_PluginBase):
                     storage=storage_name, path=Path(dir_path)
                 )
             except Exception as err:
-                logger.debug(
-                    f"探测 115 目录 {storage_name}:{dir_path} 失败：{err}"
-                )
+                logger.debug(f"查询 115 目录失败：{storage_name}:{dir_path}（{err}）")
                 continue
 
             if item and str(item.fileid or "").strip() == expected_dir_id:
                 logger.debug(
-                    "已匹配 MoviePilot 115 目录配置："
-                    f"{storage_name}:{item.path}（file_id={expected_dir_id}）"
+                    f"已匹配 115 待整理目录：{storage_name}:{item.path}（file_id={expected_dir_id}）"
                 )
                 return item
 
         logger.warning(
-            f"未在 MoviePilot 目录设置中匹配到 115 待整理目录 ID={expected_dir_id}，"
-            f"回退按目录 ID 直接列举（存储：{self.DEFAULT_STORAGE}）"
+            f"未匹配 115 待整理目录：MoviePilot 目录设置中没有 ID={expected_dir_id} 的目录，"
+            f"已回退按目录 ID 列举（存储 {self.DEFAULT_STORAGE}）"
         )
         return FileItem(
             storage=self.DEFAULT_STORAGE,
@@ -613,9 +602,8 @@ class CMS115Organizer(_PluginBase):
             entries = storage_chain.list_files(watch_dir_item, recursion=False) or []
         except Exception as err:
             logger.error(
-                "列举 115 待整理目录失败"
-                f"（storage={watch_dir_item.storage}, fileid={watch_dir_item.fileid}, "
-                f"path={watch_dir_item.path}）：{err}"
+                f"列举 115 待整理目录失败：{watch_dir_item.path}"
+                f"（原因：{err}，storage={watch_dir_item.storage}，fileid={watch_dir_item.fileid}）"
             )
             return {}
 
@@ -631,15 +619,15 @@ class CMS115Organizer(_PluginBase):
         if isinstance(raw_item_json, dict):
             return raw_item_json
         if not isinstance(raw_item_json, str) or not raw_item_json.strip():
-            logger.warning("忽略空的 item_json 记录")
+            logger.warning("CMS 记录已忽略：item_json 为空")
             return None
         try:
             parsed = json.loads(raw_item_json)
         except json.JSONDecodeError as err:
-            logger.warning(f"解析 item_json 失败：{err}")
+            logger.warning(f"CMS 记录已忽略：item_json 解析失败（{err}）")
             return None
         if not isinstance(parsed, dict):
-            logger.warning("忽略非 JSON 对象的 item_json 记录")
+            logger.warning("CMS 记录已忽略：item_json 不是 JSON 对象")
             return None
         return parsed
 
@@ -693,8 +681,8 @@ class CMS115Organizer(_PluginBase):
         """将各类跳过原因计数格式化为括号内的分类摘要。"""
         labels = (
             ("delete_file", "删除事件"),
-            ("parent_mismatch", "非目标目录"),
-            ("not_found", "目录中未找到"),
+            ("parent_mismatch", "不在待整理目录"),
+            ("not_found", "115 目录中未找到"),
         )
         parts = [
             f"{label} {skip_counts[key]}"

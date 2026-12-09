@@ -20,7 +20,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -93,8 +93,7 @@ class AB115Helper(_PluginBase):
             trigger = CronTrigger.from_crontab(self.SCHEDULE_CRON)
         except Exception as err:
             logger.error(
-                f"代码常量 SCHEDULE_CRON={self.SCHEDULE_CRON!r} 无效，"
-                f"无法注册定时服务：{err}"
+                f"定时服务注册失败：SCHEDULE_CRON={self.SCHEDULE_CRON!r} 无效（{err}）"
             )
             return []
 
@@ -228,7 +227,7 @@ class AB115Helper(_PluginBase):
         """执行一次批量读取待处理记录、上传至 115 并更新数据库状态的任务。"""
         lock = self._get_lock()
         if not lock.acquire(blocking=False):
-            logger.warning("上一次上传任务仍在运行，跳过本次触发")
+            logger.warning("上传任务跳过：上一次任务仍在运行")
             return {"status": "busy"}
 
         try:
@@ -288,31 +287,31 @@ class AB115Helper(_PluginBase):
         if not self._path_mappings:
             missing_configs.append("路径映射")
         if missing_configs:
-            logger.warning(f"配置不完整，请设置：{'、'.join(missing_configs)}")
+            logger.warning(f"上传任务跳过：配置不完整，请设置{'、'.join(missing_configs)}")
             summary["status"] = "invalid_config"
             return summary
 
         db_path = Path(self._db_path)
         if not db_path.is_file():
-            logger.error(f"数据库文件不存在：{db_path}")
+            logger.error(f"上传任务中止：数据库文件不存在（{db_path}）")
             summary["status"] = "db_not_found"
             return summary
 
         try:
             pending_paths = self._fetch_pending_file_paths(db_path, self.BATCH_SIZE)
         except sqlite3.Error as err:
-            logger.error(f"读取数据库待处理记录失败：{err}")
+            logger.error(f"上传任务中止：读取待上传记录失败（{err}）")
             summary["status"] = "db_error"
             return summary
 
         total = len(pending_paths)
         summary["fetched"] = total
         if not pending_paths:
-            logger.info("暂无待上传记录")
+            logger.info("上传任务结束：暂无待上传记录")
             return summary
 
         logger.info(
-            f"读取 {total} 条待上传记录，开始上传至 115（目标目录：{self._upload_dir}）"
+            f"上传任务开始：读取 {total} 条待上传记录，目标 115 目录 {self._upload_dir}"
         )
 
         storage_chain = StorageChain()
@@ -327,7 +326,7 @@ class AB115Helper(_PluginBase):
             mapped = self._map_file_path(db_file_path)
             if not mapped:
                 logger.warning(
-                    f"跳过 {progress}：未匹配路径映射（{db_file_path}）"
+                    f"跳过 {progress}：{db_file_path}（原因：未匹配路径映射）"
                 )
                 skip_counts["unmapped"] += 1
                 summary["skipped"] += 1
@@ -336,9 +335,8 @@ class AB115Helper(_PluginBase):
             local_path, rel_path = mapped
             if not local_path.is_file():
                 logger.warning(
-                    f"跳过 {progress}：本地文件不存在（{local_path}）"
+                    f"跳过 {progress}：{rel_path}（原因：本地文件不存在 {local_path}）"
                 )
-                logger.debug(f"跳过记录源路径 {progress}：{db_file_path}")
                 skip_counts["missing_file"] += 1
                 summary["skipped"] += 1
                 continue
@@ -352,7 +350,7 @@ class AB115Helper(_PluginBase):
             )
             if not target_dir_item:
                 logger.error(
-                    f"上传失败 {progress}：{rel_path}（无法定位或创建 115 目录 {target_dir_posix}）"
+                    f"上传失败 {progress}：{rel_path}（原因：无法定位或创建 115 目录 {target_dir_posix}）"
                 )
                 summary["failed"] += 1
                 continue
@@ -360,7 +358,7 @@ class AB115Helper(_PluginBase):
             size_text = self._format_file_size(self._safe_file_size(local_path))
             size_suffix = f"（{size_text}）" if size_text else ""
             logger.info(f"开始上传 {progress}：{rel_path}{size_suffix}")
-            logger.debug(f"上传路径详情 {progress}：{local_path} -> {remote_file_posix}")
+            logger.debug(f"上传路径 {progress}：{local_path} -> {remote_file_posix}")
 
             item_started = time.monotonic()
             try:
@@ -370,16 +368,12 @@ class AB115Helper(_PluginBase):
                     local_path.name,
                 )
             except Exception as err:
-                logger.error(
-                    f"上传异常 {progress}：{rel_path} -> {target_dir_posix}，错误：{err}"
-                )
+                logger.error(f"上传失败 {progress}：{rel_path}（原因：{err}）")
                 summary["failed"] += 1
                 continue
 
             if not uploaded_item:
-                logger.error(
-                    f"上传失败 {progress}：{rel_path} -> {target_dir_posix}（115 返回空结果）"
-                )
+                logger.error(f"上传失败 {progress}：{rel_path}（原因：115 未返回文件信息）")
                 summary["failed"] += 1
                 continue
 
@@ -388,16 +382,16 @@ class AB115Helper(_PluginBase):
                 updated_rows = self._mark_record_uploaded(db_path, db_file_path, updated_at)
             except sqlite3.Error as err:
                 logger.error(
-                    f"状态回写失败 {progress}：{rel_path} 已上传至 {remote_file_posix}，"
-                    f"但更新数据库失败：{err}"
+                    f"状态回写失败 {progress}：{rel_path}（原因：{err}），"
+                    f"文件已上传至 {remote_file_posix}，下次运行将重新上传"
                 )
                 summary["failed"] += 1
                 continue
 
             if updated_rows <= 0:
-                logger.warning(
-                    f"状态回写异常 {progress}：{rel_path} 已上传至 {remote_file_posix}，"
-                    f"但数据库未匹配到记录"
+                logger.error(
+                    f"状态回写失败 {progress}：{rel_path}（原因：数据库未匹配到该记录），"
+                    f"文件已上传至 {remote_file_posix}"
                 )
                 summary["failed"] += 1
                 continue
@@ -411,10 +405,10 @@ class AB115Helper(_PluginBase):
         skip_detail = self._format_skip_breakdown(skip_counts)
         total_elapsed = self._format_duration(time.monotonic() - task_started)
         logger.info(
-            f"上传任务完成：读取 {summary['fetched']} 条，"
+            f"上传任务结束：读取 {summary['fetched']} 条，"
             f"成功 {summary['uploaded']} 条，"
             f"跳过 {summary['skipped']} 条{skip_detail}，"
-            f"失败 {summary['failed']} 条（总耗时 {total_elapsed}）"
+            f"失败 {summary['failed']} 条（耗时 {total_elapsed}）"
         )
         return summary
 
@@ -468,7 +462,7 @@ class AB115Helper(_PluginBase):
                 continue
             if ":" not in line:
                 logger.warning(
-                    f"忽略第 {line_no} 行无效路径映射（缺少冒号分隔符）：{line}"
+                    f"路径映射第 {line_no} 行已忽略：{line}（原因：缺少冒号分隔符）"
                 )
                 continue
 
@@ -477,7 +471,7 @@ class AB115Helper(_PluginBase):
             dst_prefix = self._normalize_prefix(dst_raw)
             if not src_prefix or not dst_prefix:
                 logger.warning(
-                    f"忽略第 {line_no} 行不完整路径映射：{line}"
+                    f"路径映射第 {line_no} 行已忽略：{line}（原因：AB 路径或 MoviePilot 路径为空）"
                 )
                 continue
             mappings.append((src_prefix, dst_prefix))
@@ -629,9 +623,7 @@ class AB115Helper(_PluginBase):
                     child_item = storage_chain.create_folder(current_item, segment)
                 except Exception as err:
                     create_err = err
-                    logger.debug(
-                        f"创建 115 目录 {next_str} 异常，尝试回查：{err}"
-                    )
+                    logger.debug(f"创建 115 目录异常，尝试回查：{next_str}（{err}）")
                     child_item = None
 
                 if child_item:
@@ -642,8 +634,8 @@ class AB115Helper(_PluginBase):
                     ) or self._find_remote_subdir(storage_chain, current_item, segment)
 
                 if not child_item:
-                    err_detail = f"（{create_err}）" if create_err else ""
-                    logger.error(f"创建 115 目录失败：{next_str}{err_detail}")
+                    reason = create_err or "115 未返回目录信息"
+                    logger.warning(f"创建 115 目录失败：{next_str}（原因：{reason}）")
                     return None
 
             dir_cache[next_str] = child_item
@@ -661,9 +653,7 @@ class AB115Helper(_PluginBase):
                 storage=self.DEFAULT_STORAGE, path=Path(dir_posix)
             )
         except Exception as err:
-            logger.debug(
-                f"查询 115 目录 {dir_posix} 失败：{err}"
-            )
+            logger.debug(f"查询 115 目录失败：{dir_posix}（{err}）")
             return None
 
         if item and getattr(item, "type", "dir") == "dir":
@@ -677,9 +667,7 @@ class AB115Helper(_PluginBase):
         try:
             entries = storage_chain.list_files(parent_item, recursion=False) or []
         except Exception as err:
-            logger.debug(
-                f"列举 115 目录 {parent_item.path} 失败：{err}"
-            )
+            logger.debug(f"列举 115 目录失败：{parent_item.path}（{err}）")
             return None
 
         for entry in entries:
