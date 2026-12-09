@@ -1,6 +1,5 @@
 import sqlite3
 import threading
-import time
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,7 +19,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "1.0.3"
+    plugin_version = "1.0.4"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -93,7 +92,7 @@ class AB115Helper(_PluginBase):
             trigger = CronTrigger.from_crontab(self.SCHEDULE_CRON)
         except Exception as err:
             logger.error(
-                f"定时服务注册失败：SCHEDULE_CRON={self.SCHEDULE_CRON!r} 无效（{err}）"
+                f"定时服务注册失败，SCHEDULE_CRON={self.SCHEDULE_CRON!r} 无效：{err}"
             )
             return []
 
@@ -226,7 +225,7 @@ class AB115Helper(_PluginBase):
         """执行一次批量读取待处理记录、上传至 115 并更新数据库状态的任务。"""
         lock = self._get_lock()
         if not lock.acquire(blocking=False):
-            logger.warning("上传任务跳过：上一次任务仍在运行")
+            logger.warning("上一次上传任务仍在运行，跳过本次执行")
             return {"status": "busy"}
 
         try:
@@ -267,7 +266,6 @@ class AB115Helper(_PluginBase):
 
     def _execute_upload(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """执行核心上传流程并返回本次运行统计摘要。"""
-        task_started = time.monotonic()
         run_dt = now or datetime.now()
         summary: Dict[str, Any] = {
             "status": "ok",
@@ -286,59 +284,49 @@ class AB115Helper(_PluginBase):
         if not self._path_mappings:
             missing_configs.append("路径映射")
         if missing_configs:
-            logger.warning(f"上传任务跳过：配置不完整，请设置{'、'.join(missing_configs)}")
+            logger.error(f"配置不完整，无法上传文件，请设置{'、'.join(missing_configs)}")
             summary["status"] = "invalid_config"
             return summary
 
         db_path = Path(self._db_path)
         if not db_path.is_file():
-            logger.error(f"上传任务中止：数据库文件不存在（{db_path}）")
+            logger.error(f"数据库文件不存在：{db_path}")
             summary["status"] = "db_not_found"
             return summary
 
+        logger.info("开始检查待上传的文件 ...")
         try:
             pending_paths = self._fetch_pending_file_paths(db_path, self.BATCH_SIZE)
         except sqlite3.Error as err:
-            logger.error(f"上传任务中止：读取待上传记录失败（{err}）")
+            logger.error(f"读取待上传文件失败：{err}")
             summary["status"] = "db_error"
             return summary
 
         total = len(pending_paths)
         summary["fetched"] = total
         if not pending_paths:
-            logger.info("上传任务结束：暂无待上传记录")
+            logger.info("没有待上传的文件")
             return summary
 
-        logger.info(
-            f"上传任务开始：读取 {total} 条待上传记录，目标 115 目录 {self._upload_dir}"
-        )
+        logger.info(f"开始上传队列处理，当前共 {total} 个文件 ...")
 
         storage_chain = StorageChain()
         dir_cache: Dict[str, FileItem] = {}
-        skip_counts: Dict[str, int] = {
-            "unmapped": 0,
-            "missing_file": 0,
-        }
 
-        for idx, db_file_path in enumerate(pending_paths, start=1):
-            progress = f"[{idx}/{total}]"
+        for db_file_path in pending_paths:
             mapped = self._map_file_path(db_file_path)
             if not mapped:
-                logger.warning(
-                    f"跳过 {progress}：{db_file_path}（原因：未匹配路径映射）"
-                )
-                skip_counts["unmapped"] += 1
+                logger.warning(f"{db_file_path} 未匹配到路径映射，跳过上传")
                 summary["skipped"] += 1
                 continue
 
             local_path, rel_path = mapped
             if not local_path.is_file():
-                logger.warning(
-                    f"跳过 {progress}：{rel_path}（原因：本地文件不存在 {local_path}）"
-                )
-                skip_counts["missing_file"] += 1
+                logger.warning(f"{local_path} 文件不存在，跳过上传")
                 summary["skipped"] += 1
                 continue
+
+            logger.info(f"正在上传 {local_path.name} ...")
 
             target_dir_posix = self._build_remote_dir_path(self._upload_dir, rel_path)
             remote_file_posix = str(PurePosixPath(target_dir_posix) / local_path.name)
@@ -349,17 +337,16 @@ class AB115Helper(_PluginBase):
             )
             if not target_dir_item:
                 logger.error(
-                    f"上传失败 {progress}：{rel_path}（原因：无法定位或创建 115 目录 {target_dir_posix}）"
+                    f"{local_path.name} 上传失败：无法定位或创建目录 "
+                    f"【{self.DEFAULT_STORAGE}】{target_dir_posix}"
                 )
                 summary["failed"] += 1
                 continue
 
-            size_text = self._format_file_size(self._safe_file_size(local_path))
-            size_suffix = f"（{size_text}）" if size_text else ""
-            logger.info(f"开始上传 {progress}：{rel_path}{size_suffix}")
-            logger.debug(f"上传路径 {progress}：{local_path} -> {remote_file_posix}")
+            logger.info(
+                f"正在上传文件：{local_path} 到 【{self.DEFAULT_STORAGE}】{remote_file_posix}"
+            )
 
-            item_started = time.monotonic()
             try:
                 uploaded_item = storage_chain.upload_file(
                     target_dir_item,
@@ -367,12 +354,12 @@ class AB115Helper(_PluginBase):
                     local_path.name,
                 )
             except Exception as err:
-                logger.error(f"上传失败 {progress}：{rel_path}（原因：{err}）")
+                logger.error(f"{local_path.name} 上传失败：{err}")
                 summary["failed"] += 1
                 continue
 
             if not uploaded_item:
-                logger.error(f"上传失败 {progress}：{rel_path}（原因：115 未返回文件信息）")
+                logger.error(f"{local_path.name} 上传失败：115 未返回文件信息")
                 summary["failed"] += 1
                 continue
 
@@ -381,33 +368,28 @@ class AB115Helper(_PluginBase):
                 updated_rows = self._mark_record_uploaded(db_path, db_file_path, updated_at)
             except sqlite3.Error as err:
                 logger.error(
-                    f"状态回写失败 {progress}：{rel_path}（原因：{err}），"
-                    f"文件已上传至 {remote_file_posix}，下次运行将重新上传"
+                    f"{local_path.name} 已上传至 【{self.DEFAULT_STORAGE}】{remote_file_posix}，"
+                    f"但更新数据库状态失败：{err}"
                 )
                 summary["failed"] += 1
                 continue
 
             if updated_rows <= 0:
                 logger.error(
-                    f"状态回写失败 {progress}：{rel_path}（原因：数据库未匹配到该记录），"
-                    f"文件已上传至 {remote_file_posix}"
+                    f"{local_path.name} 已上传至 【{self.DEFAULT_STORAGE}】{remote_file_posix}，"
+                    "但数据库未匹配到该记录"
                 )
                 summary["failed"] += 1
                 continue
 
             summary["uploaded"] += 1
-            item_elapsed = self._format_duration(time.monotonic() - item_started)
-            logger.info(
-                f"上传完成 {progress}：{remote_file_posix}（耗时 {item_elapsed}）"
-            )
+            logger.info(f"{local_path.name} 上传完成")
 
-        skip_detail = self._format_skip_breakdown(skip_counts)
-        total_elapsed = self._format_duration(time.monotonic() - task_started)
         logger.info(
-            f"上传任务结束：读取 {summary['fetched']} 条，"
-            f"成功 {summary['uploaded']} 条，"
-            f"跳过 {summary['skipped']} 条{skip_detail}，"
-            f"失败 {summary['failed']} 条（耗时 {total_elapsed}）"
+            f"上传队列处理完成，共 {summary['fetched']} 个文件，"
+            f"成功 {summary['uploaded']} 个，"
+            f"跳过 {summary['skipped']} 个，"
+            f"失败 {summary['failed']} 个"
         )
         return summary
 
@@ -460,9 +442,7 @@ class AB115Helper(_PluginBase):
             if not line or line.startswith("#"):
                 continue
             if ":" not in line:
-                logger.warning(
-                    f"路径映射第 {line_no} 行已忽略：{line}（原因：缺少冒号分隔符）"
-                )
+                logger.warning(f"路径映射第 {line_no} 行格式无效，缺少冒号分隔符：{line}")
                 continue
 
             src_raw, dst_raw = line.split(":", 1)
@@ -470,7 +450,7 @@ class AB115Helper(_PluginBase):
             dst_prefix = self._normalize_prefix(dst_raw)
             if not src_prefix or not dst_prefix:
                 logger.warning(
-                    f"路径映射第 {line_no} 行已忽略：{line}（原因：AB 路径或 MoviePilot 路径为空）"
+                    f"路径映射第 {line_no} 行格式无效，AB 路径或 MoviePilot 路径为空：{line}"
                 )
                 continue
             mappings.append((src_prefix, dst_prefix))
@@ -622,11 +602,13 @@ class AB115Helper(_PluginBase):
                     child_item = storage_chain.create_folder(current_item, segment)
                 except Exception as err:
                     create_err = err
-                    logger.debug(f"创建 115 目录异常，尝试回查：{next_str}（{err}）")
+                    logger.debug(
+                        f"创建目录 【{self.DEFAULT_STORAGE}】{next_str} 异常，尝试回查：{err}"
+                    )
                     child_item = None
 
                 if child_item:
-                    logger.debug(f"已创建 115 目录：{next_str}")
+                    logger.debug(f"已创建目录：【{self.DEFAULT_STORAGE}】{next_str}")
                 else:
                     child_item = self._safe_get_remote_dir(
                         storage_chain, next_str
@@ -634,7 +616,9 @@ class AB115Helper(_PluginBase):
 
                 if not child_item:
                     reason = create_err or "115 未返回目录信息"
-                    logger.warning(f"创建 115 目录失败：{next_str}（原因：{reason}）")
+                    logger.warning(
+                        f"创建目录 【{self.DEFAULT_STORAGE}】{next_str} 失败：{reason}"
+                    )
                     return None
 
             dir_cache[next_str] = child_item
@@ -652,7 +636,9 @@ class AB115Helper(_PluginBase):
                 storage=self.DEFAULT_STORAGE, path=Path(dir_posix)
             )
         except Exception as err:
-            logger.debug(f"查询 115 目录失败：{dir_posix}（{err}）")
+            logger.debug(
+                f"查询目录 【{self.DEFAULT_STORAGE}】{dir_posix} 失败：{err}"
+            )
             return None
 
         if item and getattr(item, "type", "dir") == "dir":
@@ -666,61 +652,12 @@ class AB115Helper(_PluginBase):
         try:
             entries = storage_chain.list_files(parent_item, recursion=False) or []
         except Exception as err:
-            logger.debug(f"列举 115 目录失败：{parent_item.path}（{err}）")
+            logger.debug(
+                f"列举目录 【{self.DEFAULT_STORAGE}】{parent_item.path} 失败：{err}"
+            )
             return None
 
         for entry in entries:
             if getattr(entry, "type", None) == "dir" and getattr(entry, "name", None) == name:
                 return entry
         return None
-
-    @staticmethod
-    def _safe_file_size(local_path: Path) -> int:
-        """安全获取本地文件字节大小，失败时返回 -1。"""
-        try:
-            return local_path.stat().st_size
-        except OSError:
-            return -1
-
-    @staticmethod
-    def _format_file_size(size_bytes: int) -> str:
-        """将字节数格式化为易读的文件大小字符串。"""
-        if size_bytes < 0:
-            return ""
-        units = ("B", "KB", "MB", "GB", "TB")
-        value = float(size_bytes)
-        for unit in units:
-            if value < 1024 or unit == units[-1]:
-                if unit == "B":
-                    return f"{int(value)} B"
-                return f"{value:.2f} {unit}" if unit in ("GB", "TB") else f"{value:.1f} {unit}"
-            value /= 1024
-        return ""
-
-    @staticmethod
-    def _format_duration(seconds: float) -> str:
-        """将秒数格式化为简洁的耗时字符串。"""
-        elapsed = max(0.0, seconds)
-        if elapsed < 60:
-            return f"{elapsed:.1f}s"
-        minutes, rem = divmod(elapsed, 60)
-        if minutes < 60:
-            return f"{int(minutes)}m {rem:.1f}s"
-        hours, rem_minutes = divmod(int(minutes), 60)
-        return f"{hours}h {rem_minutes}m {rem:.0f}s"
-
-    @staticmethod
-    def _format_skip_breakdown(skip_counts: Dict[str, int]) -> str:
-        """将各类跳过原因计数格式化为括号内的分类摘要。"""
-        labels = (
-            ("unmapped", "未匹配路径映射"),
-            ("missing_file", "本地文件不存在"),
-        )
-        parts = [
-            f"{label} {skip_counts[key]}"
-            for key, label in labels
-            if skip_counts.get(key, 0) > 0
-        ]
-        if not parts:
-            return ""
-        return f"（{'、'.join(parts)}）"
