@@ -157,7 +157,6 @@ class AB115Helper(_PluginBase):
                                             "model": "db_path",
                                             "label": "数据库路径",
                                             "placeholder": "/organized-records/data.db",
-                                            "persistentHint": True,
                                         },
                                     }
                                 ],

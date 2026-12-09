@@ -23,7 +23,7 @@ class CMS115Organizer(_PluginBase):
     plugin_name = "CMS115自动整理"
     plugin_desc = "基于 CMS 同步事件，自动识别并整理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/jxxghp/MoviePilot-Frontend/refs/heads/v2/src/assets/images/misc/u115.png"
-    plugin_version = "1.0.9"
+    plugin_version = "1.0.10"
     plugin_author = "yufelix"
     author_url = "https://github.com/yufelix1"
     plugin_config_prefix = "cms115organizer_"
@@ -161,7 +161,6 @@ class CMS115Organizer(_PluginBase):
                                             "model": "cms_db_path",
                                             "label": "CMS 数据库路径",
                                             "placeholder": "/cms/config/cms-online.db",
-                                            "persistentHint": True,
                                         },
                                     }
                                 ],
@@ -175,7 +174,6 @@ class CMS115Organizer(_PluginBase):
                                         "props": {
                                             "model": "watch_dir_id",
                                             "label": "115 待整理目录 ID",
-                                            "persistentHint": True,
                                         },
                                     }
                                 ],
@@ -413,12 +411,16 @@ class CMS115Organizer(_PluginBase):
                 f"storage={entry.storage}"
             )
             try:
-                transfer_chain.do_transfer(fileitem=entry)
-                summary["submitted"] += 1
+                ok, message = transfer_chain.do_transfer(fileitem=entry)
             except Exception as err:
+                ok, message = False, err
+            if ok:
+                summary["submitted"] += 1
+            else:
                 summary["failed"] += 1
+                reason = message or "未知原因"
                 logger.error(
-                    f"整理失败 {progress}：{target_display}（原因：{err}，file_id={file_id}）"
+                    f"整理失败 {progress}：{target_display}（原因：{reason}，file_id={file_id}）"
                 )
 
         logger.info(
@@ -447,12 +449,12 @@ class CMS115Organizer(_PluginBase):
 
     @staticmethod
     def _open_sqlite_readonly(db_path: Path) -> sqlite3.Connection:
-        """优先使用 SQLite 只读 URI 模式打开数据库，避免影响 CMS 写入。"""
+        """仅以 SQLite 只读 URI 模式打开数据库，打开失败时直接抛出异常，不回退读写模式。"""
         uri = f"file:{quote(str(db_path))}?mode=ro"
         try:
             return sqlite3.connect(uri, uri=True, timeout=10)
-        except sqlite3.OperationalError:
-            return sqlite3.connect(str(db_path), timeout=10)
+        except sqlite3.OperationalError as err:
+            raise sqlite3.OperationalError(f"只读模式打开失败：{err}") from err
 
     def _deduplicate_records(
         self,
