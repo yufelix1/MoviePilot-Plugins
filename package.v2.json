@@ -8,6 +8,7 @@
     "author": "yufelix",
     "level": 1,
     "system_version": ">=2.12.0,<3",
+    "v3": false,
     "release": true,
     "history": {
       "v1.0.11": "优化日志",
@@ -33,6 +34,7 @@
     "author": "yufelix",
     "level": 1,
     "system_version": ">=2.12.0,<3",
+    "v3": false,
     "release": true,
     "history": {
       "v1.0.4": "优化日志",
