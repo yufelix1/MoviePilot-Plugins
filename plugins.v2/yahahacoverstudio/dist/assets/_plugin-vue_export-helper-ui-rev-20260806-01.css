@@ -1,4 +1,4 @@
-:root {
+:where([data-mcr-theme]) {
   --mcr-font-display: 'McrHeading', 'Be Vietnam Pro', 'Avenir Next', 'Satoshi', 'Geist',
     'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', ui-sans-serif, system-ui, sans-serif;
   --mcr-font-body: 'Inter', 'Avenir Next', 'Satoshi', 'Geist', 'PingFang SC',
@@ -979,7 +979,6 @@
 /* Clean Colorful Theme
    Provides the shared theme tokens requested for the Vue federation UI while
    keeping cover preview/canvas colors controlled by the editor rendering code. */
-:root,
 [data-theme="light"],
 [data-mcr-theme],
 [data-mcr-theme="light"] {
