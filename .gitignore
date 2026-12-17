@@ -161,6 +161,12 @@ cython_debug/
 
 .idea/
 .vscode/
-.agents/
+
+# 前端构建产物与系统文件
+node_modules/
+yarn.lock
 .DS_Store
+
+# 本地开发与测试忽略
+.agents/
 /tests/*
