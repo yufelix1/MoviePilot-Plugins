@@ -10,10 +10,14 @@ from apscheduler.triggers.cron import CronTrigger
 
 from app.chain.storage import StorageChain
 from app.schemas import FileItem
+from app.schemas.types import EventType
 from app.sdk import scheduler as scheduler_sdk
 from app.sdk.config import settings
+from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
+from app.sdk.network import RequestUtils
 from app.sdk.plugin import _PluginBase
+from app.sdk.services import DownloaderHelper
 
 
 class AB115Helper(_PluginBase):
@@ -22,7 +26,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "3.0.0"
+    plugin_version = "3.1.0"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -33,6 +37,9 @@ class AB115Helper(_PluginBase):
     SCHEDULE_CRON: str = "5,35 * * * *"
     # 宿主一次性任务 ID
     ONCE_JOB_ID: str = "upload_once"
+    # 远程命令名称与动作标识
+    COMMAND_NAME: str = "/ab"
+    COMMAND_ACTION: str = "ab115helper_archive"
     # 单次定时任务最多读取的待处理记录数
     BATCH_SIZE: int = 20
     # 默认 115 存储标识
@@ -41,24 +48,30 @@ class AB115Helper(_PluginBase):
     TABLE_NAME: str = "organized_files"
     # SQLite 连接与锁等待超时时间（秒）
     SQLITE_TIMEOUT: int = 10
+    # AutoBangumi REST API 请求超时时间（秒）
+    HTTP_TIMEOUT: int = 15
 
     # 运行时配置状态
     _enabled: bool = False
     _onlyonce: bool = False
     _db_path: str = ""
     _upload_dir: str = ""
+    _ab_url: str = ""
+    _ab_token: str = ""
     _path: str = ""
     _path_mappings: List[Tuple[str, str]] = []
     _scheduler: Optional[BackgroundScheduler] = None
     _lock: Optional[threading.Lock] = None
 
     def init_plugin(self, config: dict = None) -> None:
-        """根据配置初始化插件运行状态、路径映射与一次性立即执行任务。"""
+        """根据配置初始化插件运行状态、AutoBangumi 接口配置、路径映射与一次性立即执行任务。"""
         self.stop_service()
         self._enabled = False
         self._onlyonce = False
         self._db_path = ""
         self._upload_dir = ""
+        self._ab_url = ""
+        self._ab_token = ""
         self._path = ""
         self._path_mappings = []
 
@@ -69,6 +82,8 @@ class AB115Helper(_PluginBase):
         self._onlyonce = bool(config.get("onlyonce"))
         self._db_path = str(config.get("db_path") or "").strip()
         self._upload_dir = self._normalize_remote_dir(str(config.get("upload_dir") or ""))
+        self._ab_url = self._normalize_ab_url(str(config.get("ab_url") or ""))
+        self._ab_token = str(config.get("ab_token") or "").strip()
         self._path = str(config.get("path") or "")
         self._path_mappings = self._parse_path_mappings(self._path)
 
@@ -83,8 +98,16 @@ class AB115Helper(_PluginBase):
 
     @staticmethod
     def get_command() -> List[Dict[str, Any]]:
-        """当前插件不注册远程命令。"""
-        return []
+        """注册插件远程命令：按番剧名上传 115、归档、禁用 RSS 并清理种子。"""
+        return [
+            {
+                "cmd": AB115Helper.COMMAND_NAME,
+                "event": EventType.PluginAction,
+                "desc": "AB115 番剧归档清理",
+                "category": "",
+                "data": {"action": AB115Helper.COMMAND_ACTION},
+            }
+        ]
 
     def get_api(self) -> List[Dict[str, Any]]:
         """当前插件不注册后端 API。"""
@@ -189,6 +212,40 @@ class AB115Helper(_PluginBase):
                         "content": [
                             {
                                 "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "ab_url",
+                                            "label": "AB 地址",
+                                            "placeholder": "http://127.0.0.1:7892",
+                                        },
+                                    }
+                                ],
+                            },
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 6},
+                                "content": [
+                                    {
+                                        "component": "VTextField",
+                                        "props": {
+                                            "model": "ab_token",
+                                            "label": "AB Token",
+                                            "placeholder": "AutoBangumi API Token",
+                                            "type": "password",
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
+                            {
+                                "component": "VCol",
                                 "props": {"cols": 12},
                                 "content": [
                                     {
@@ -211,6 +268,8 @@ class AB115Helper(_PluginBase):
             "onlyonce": False,
             "db_path": "",
             "upload_dir": "",
+            "ab_url": "",
+            "ab_token": "",
             "path": "",
         }
 
@@ -236,6 +295,44 @@ class AB115Helper(_PluginBase):
         except Exception as err:
             logger.error(f"停止后台服务失败：{err}")
 
+    @eventmanager.register(EventType.PluginAction)
+    def handle_command(self, event: Event) -> None:
+        """响应 /ab <番剧名> 远程命令，执行上传、归档、禁用 RSS、删种及状态更新。"""
+        if not event or not event.event_data:
+            return
+        event_data = event.event_data
+        if event_data.get("action") != self.COMMAND_ACTION:
+            return
+        if not self.get_state():
+            logger.warning("插件未启用，忽略 /ab 命令")
+            return
+
+        channel = event_data.get("channel")
+        user = event_data.get("user")
+        bangumi_name = str(event_data.get("arg_str") or "").strip()
+        if not bangumi_name:
+            logger.warning("收到 /ab 命令但未提供番剧名称")
+            self._reply_command(
+                channel=channel,
+                user=user,
+                title=f"{self.plugin_name}命令参数缺失",
+                text=f"请指定番剧名称，例如：{self.COMMAND_NAME} JOJO的奇妙冒险",
+            )
+            return
+
+        self._reply_command(
+            channel=channel,
+            user=user,
+            title=f"{self.plugin_name}开始处理",
+            text=(
+                f"开始处理番剧「{bangumi_name}」："
+                "上传 115、归档、禁用 RSS、删除种子与数据文件并更新状态 ..."
+            ),
+        )
+        summary = self.run_bangumi_archive(bangumi_name)
+        title, text = self._format_archive_reply(bangumi_name, summary)
+        self._reply_command(channel=channel, user=user, title=title, text=text)
+
     def run_upload(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """执行一次批量读取待处理记录、上传至 115 并更新数据库状态的任务。"""
         lock = self._get_lock()
@@ -245,6 +342,21 @@ class AB115Helper(_PluginBase):
 
         try:
             return self._execute_upload(now=now)
+        finally:
+            lock.release()
+
+    def run_bangumi_archive(
+        self, bangumi_name: str, now: Optional[datetime] = None
+    ) -> Dict[str, Any]:
+        """按番剧名称执行全量上传 115、AB 归档、禁用 RSS、删除种子与数据文件并标记 status=2。"""
+        clean_name = str(bangumi_name or "").strip()
+        lock = self._get_lock()
+        if not lock.acquire(blocking=False):
+            logger.warning(f"当前有任务正在运行，跳过番剧「{clean_name}」的归档清理")
+            return {"status": "busy", "bangumi_name": clean_name}
+
+        try:
+            return self._execute_bangumi_archive(clean_name, now=now)
         finally:
             lock.release()
 
@@ -261,6 +373,8 @@ class AB115Helper(_PluginBase):
             "onlyonce": self._onlyonce,
             "db_path": self._db_path,
             "upload_dir": self._upload_dir,
+            "ab_url": self._ab_url,
+            "ab_token": self._ab_token,
             "path": self._path,
         }
 
@@ -337,12 +451,166 @@ class AB115Helper(_PluginBase):
             logger.info("没有待上传的文件")
             return summary
 
+        self._upload_file_paths(db_path=db_path, file_paths=pending_paths, summary=summary, now=now)
+        return summary
+
+    def _execute_bangumi_archive(
+        self, bangumi_name: str, now: Optional[datetime] = None
+    ) -> Dict[str, Any]:
+        """执行按番剧名上传 115、调用 AB 归档与禁用 RSS、删种删文件及写回 status=2 的完整流程。"""
+        run_dt = now or datetime.now()
+        summary: Dict[str, Any] = {
+            "status": "ok",
+            "bangumi_name": bangumi_name,
+            "run_time": run_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "fetched": 0,
+            "uploaded": 0,
+            "skipped": 0,
+            "failed": 0,
+            "archived_bangumi_ids": [],
+            "disabled_rss_ids": [],
+            "deleted_torrents": 0,
+            "missing_torrents": 0,
+            "updated_records": 0,
+            "error": "",
+        }
+
+        if not bangumi_name:
+            summary["status"] = "invalid_args"
+            summary["error"] = "番剧名称不能为空"
+            logger.error(summary["error"])
+            return summary
+
+        missing_configs: List[str] = []
+        if not self._db_path:
+            missing_configs.append("数据库路径")
+        if not self._upload_dir:
+            missing_configs.append("115 上传目录")
+        if not self._path_mappings:
+            missing_configs.append("路径映射")
+        if not self._ab_url:
+            missing_configs.append("AB 地址")
+        if not self._ab_token:
+            missing_configs.append("AB Token")
+        if missing_configs:
+            summary["status"] = "invalid_config"
+            summary["error"] = (
+                f"配置不完整，无法处理番剧「{bangumi_name}」，请设置{'、'.join(missing_configs)}"
+            )
+            logger.error(summary["error"])
+            return summary
+
+        db_path = Path(self._db_path)
+        if not db_path.is_file():
+            summary["status"] = "db_not_found"
+            summary["error"] = f"数据库文件不存在：{db_path}"
+            logger.error(summary["error"])
+            return summary
+
+        logger.info(f"开始检查番剧「{bangumi_name}」待处理记录 ...")
+        try:
+            records = self._fetch_bangumi_records(db_path, bangumi_name)
+        except sqlite3.Error as err:
+            summary["status"] = "db_error"
+            summary["error"] = f"读取番剧「{bangumi_name}」记录失败：{err}"
+            logger.error(summary["error"])
+            return summary
+
+        summary["fetched"] = len(records)
+        if not records:
+            summary["status"] = "not_found"
+            summary["error"] = f"未找到番剧「{bangumi_name}」的待处理记录"
+            logger.info(summary["error"])
+            return summary
+
+        file_paths = [str(record["file_path"]) for record in records]
+        self._upload_file_paths(db_path=db_path, file_paths=file_paths, summary=summary, now=now)
+
+        if summary["failed"] > 0 or summary["skipped"] > 0:
+            summary["status"] = "upload_incomplete"
+            summary["error"] = (
+                f"番剧「{bangumi_name}」上传阶段未全部完成"
+                f"（成功 {summary['uploaded']}，跳过 {summary['skipped']}，失败 {summary['failed']}），"
+                "已中止后续归档、禁用 RSS 与删种操作"
+            )
+            logger.error(summary["error"])
+            return summary
+
+        bangumi_ids = self._unique_ints(record.get("bangumi_id") for record in records)
+        for bangumi_id in bangumi_ids:
+            ok, err_msg = self._archive_bangumi(bangumi_id)
+            if not ok:
+                summary["status"] = "ab_archive_failed"
+                summary["error"] = f"AutoBangumi 归档番剧 {bangumi_id} 失败：{err_msg}"
+                logger.error(summary["error"])
+                return summary
+            summary["archived_bangumi_ids"].append(bangumi_id)
+
+        rss_ids = self._unique_ints(record.get("rss_id") for record in records)
+        if not rss_ids:
+            logger.warning(f"番剧「{bangumi_name}」记录中未包含 rss_id，跳过禁用 RSS")
+        for rss_id in rss_ids:
+            ok, err_msg = self._disable_rss(rss_id)
+            if not ok:
+                summary["status"] = "ab_rss_disable_failed"
+                summary["error"] = f"AutoBangumi 禁用 RSS {rss_id} 失败：{err_msg}"
+                logger.error(summary["error"])
+                return summary
+            summary["disabled_rss_ids"].append(rss_id)
+
+        torrent_targets = self._collect_torrent_targets(records)
+        ok, deleted_count, missing_count, err_msg = self._delete_torrents_with_files(
+            torrent_targets
+        )
+        summary["deleted_torrents"] = deleted_count
+        summary["missing_torrents"] = missing_count
+        if not ok:
+            summary["status"] = "delete_torrents_failed"
+            summary["error"] = f"删除种子与数据文件失败：{err_msg}"
+            logger.error(summary["error"])
+            return summary
+
+        updated_at = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            updated_rows = self._mark_records_archived(db_path, file_paths, updated_at)
+        except sqlite3.Error as err:
+            summary["status"] = "db_error"
+            summary["error"] = f"更新番剧「{bangumi_name}」数据库状态为 2 失败：{err}"
+            logger.error(summary["error"])
+            return summary
+
+        summary["updated_records"] = updated_rows
+        if updated_rows <= 0:
+            summary["status"] = "db_error"
+            summary["error"] = f"更新番剧「{bangumi_name}」数据库状态为 2 时未匹配到记录"
+            logger.error(summary["error"])
+            return summary
+
+        logger.info(
+            f"番剧「{bangumi_name}」处理完成：上传 {summary['uploaded']} 个，"
+            f"归档番剧 {summary['archived_bangumi_ids']}，"
+            f"禁用 RSS {summary['disabled_rss_ids']}，"
+            f"删除种子 {summary['deleted_torrents']} 个"
+            f"（未找到 {summary['missing_torrents']} 个），"
+            f"更新状态为 2 共 {summary['updated_records']} 条"
+        )
+        return summary
+
+    def _upload_file_paths(
+        self,
+        db_path: Path,
+        file_paths: List[str],
+        summary: Dict[str, Any],
+        now: Optional[datetime] = None,
+    ) -> None:
+        """按当前路径映射依次上传给定文件列表至 115，并在每条成功后更新 status=1。"""
+        total = len(file_paths)
         logger.info(f"开始上传队列处理，当前共 {total} 个文件 ...")
 
         storage_chain = StorageChain()
         dir_cache: Dict[str, FileItem] = {}
 
-        for db_file_path in pending_paths:
+        for db_file_path in file_paths:
             mapped = self._map_file_path(db_file_path)
             if not mapped:
                 logger.warning(f"{db_file_path} 未匹配到路径映射，跳过上传")
@@ -421,7 +689,6 @@ class AB115Helper(_PluginBase):
             f"跳过 {summary['skipped']} 个，"
             f"失败 {summary['failed']} 个"
         )
-        return summary
 
     def _connect_sqlite(self, db_path: Path) -> sqlite3.Connection:
         """打开 SQLite 数据库连接并配置锁等待超时。"""
@@ -444,6 +711,37 @@ class AB115Helper(_PluginBase):
         finally:
             conn.close()
 
+    def _fetch_bangumi_records(
+        self, db_path: Path, bangumi_name: str
+    ) -> List[Dict[str, Any]]:
+        """按番剧名称读取所有 status 为 0 或 1 的记录。"""
+        sql = (
+            f"SELECT file_path, bangumi_id, rss_id, torrent_hash, downloader_id, status "
+            f"FROM {self.TABLE_NAME} "
+            "WHERE bangumi_name = ? AND status IN (0, 1) "
+            "ORDER BY created_at ASC, rowid ASC"
+        )
+        conn = self._connect_sqlite(db_path)
+        try:
+            cursor = conn.execute(sql, (bangumi_name,))
+            rows: List[Dict[str, Any]] = []
+            for row in cursor.fetchall():
+                if not row or not row[0]:
+                    continue
+                rows.append(
+                    {
+                        "file_path": str(row[0]),
+                        "bangumi_id": row[1],
+                        "rss_id": row[2],
+                        "torrent_hash": str(row[3] or "").strip(),
+                        "downloader_id": str(row[4] or "").strip(),
+                        "status": row[5],
+                    }
+                )
+            return rows
+        finally:
+            conn.close()
+
     def _mark_record_uploaded(
         self, db_path: Path, file_path: str, updated_at: str
     ) -> int:
@@ -460,6 +758,316 @@ class AB115Helper(_PluginBase):
             return cursor.rowcount
         finally:
             conn.close()
+
+    def _mark_records_archived(
+        self, db_path: Path, file_paths: List[str], updated_at: str
+    ) -> int:
+        """将指定记录批量标记为已归档清理（status=2）并更新 updated_at 字段。"""
+        if not file_paths:
+            return 0
+        sql = (
+            f"UPDATE {self.TABLE_NAME} "
+            "SET status = 2, updated_at = ? "
+            "WHERE file_path = ?"
+        )
+        params = [(updated_at, path) for path in file_paths]
+        conn = self._connect_sqlite(db_path)
+        try:
+            cursor = conn.executemany(sql, params)
+            conn.commit()
+            return cursor.rowcount
+        finally:
+            conn.close()
+
+    def _archive_bangumi(self, bangumi_id: int) -> Tuple[bool, str]:
+        """调用 AutoBangumi REST API 归档指定番剧。"""
+        url = self._build_ab_api_url(f"bangumi/archive/{bangumi_id}")
+        ok, err_msg = self._call_ab_patch(url)
+        if ok:
+            logger.info(f"AutoBangumi 已归档番剧 ID={bangumi_id}")
+        return ok, err_msg
+
+    def _disable_rss(self, rss_id: int) -> Tuple[bool, str]:
+        """调用 AutoBangumi REST API 禁用指定 RSS 订阅。"""
+        url = self._build_ab_api_url(f"rss/disable/{rss_id}")
+        ok, err_msg = self._call_ab_patch(url)
+        if ok:
+            logger.info(f"AutoBangumi 已禁用 RSS ID={rss_id}")
+        return ok, err_msg
+
+    def _call_ab_patch(self, url: str) -> Tuple[bool, str]:
+        """向 AutoBangumi API 发起带 Bearer Token 鉴权的 PATCH 请求。"""
+        headers = {"Authorization": self._build_ab_auth_header(self._ab_token)}
+        try:
+            response = RequestUtils(
+                headers=headers,
+                timeout=self.HTTP_TIMEOUT,
+            ).request(
+                method="patch",
+                url=url,
+                raise_exception=False,
+            )
+        except Exception as err:
+            return False, str(err)
+
+        if response is None:
+            return False, "接口无响应"
+
+        status_code = getattr(response, "status_code", None)
+        if isinstance(status_code, int) and 200 <= status_code < 300:
+            return True, ""
+
+        body_text = ""
+        raw_text = getattr(response, "text", None)
+        if isinstance(raw_text, str):
+            body_text = raw_text.strip()[:200]
+        detail = f"HTTP {status_code}"
+        if body_text:
+            detail = f"{detail}: {body_text}"
+        return False, detail
+
+    def _build_ab_api_url(self, endpoint: str) -> str:
+        """将配置的 AB 地址与接口路径拼接为完整的 /api/v1 请求 URL。"""
+        base = self._normalize_ab_url(self._ab_url)
+        if not base.endswith("/api/v1"):
+            base = f"{base}/api/v1"
+        return f"{base}/{endpoint.lstrip('/')}"
+
+    @staticmethod
+    def _normalize_ab_url(raw_url: str) -> str:
+        """规范化 AutoBangumi 地址，去除首尾空白及多余尾部斜杠。"""
+        return str(raw_url or "").strip().rstrip("/")
+
+    @staticmethod
+    def _build_ab_auth_header(raw_token: str) -> str:
+        """构造 AutoBangumi Bearer 鉴权请求头，避免重复拼接 Bearer 前缀。"""
+        token = str(raw_token or "").strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        return f"Bearer {token}"
+
+    @staticmethod
+    def _unique_ints(values: Any) -> List[int]:
+        """按原顺序去重提取非空整数 ID 列表。"""
+        seen: set[int] = set()
+        result: List[int] = []
+        for value in values:
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                int_val = int(value)
+            except (TypeError, ValueError):
+                continue
+            if int_val not in seen:
+                seen.add(int_val)
+                result.append(int_val)
+        return result
+
+    @staticmethod
+    def _collect_torrent_targets(records: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
+        """按种子哈希去重提取 (torrent_hash, downloader_id) 列表。"""
+        seen: set[str] = set()
+        targets: List[Tuple[str, str]] = []
+        for record in records:
+            torrent_hash = str(record.get("torrent_hash") or "").strip()
+            if not torrent_hash:
+                continue
+            key = torrent_hash.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            downloader_id = str(record.get("downloader_id") or "").strip()
+            targets.append((torrent_hash, downloader_id))
+        return targets
+
+    def _delete_torrents_with_files(
+        self, torrent_targets: List[Tuple[str, str]]
+    ) -> Tuple[bool, int, int, str]:
+        """通过 MoviePilot 下载器删除指定种子及其数据文件，返回 (是否成功, 已删数, 未找到数, 错误信息)。"""
+        if not torrent_targets:
+            return True, 0, 0, ""
+
+        raw_services = DownloaderHelper().get_services() or {}
+        active_services: List[Tuple[str, Any]] = []
+        for service_name, service in raw_services.items():
+            instance = getattr(service, "instance", None)
+            if not instance:
+                continue
+            is_inactive = getattr(instance, "is_inactive", None)
+            if callable(is_inactive) and is_inactive():
+                logger.warning(f"下载器 {service_name} 未连接，跳过")
+                continue
+            active_services.append((str(service_name), service))
+
+        if not active_services:
+            return False, 0, 0, "未找到可用的下载器实例"
+
+        grouped: Dict[str, List[str]] = {}
+        for torrent_hash, downloader_id in torrent_targets:
+            grouped.setdefault(downloader_id, []).append(torrent_hash)
+
+        deleted_count = 0
+        missing_count = 0
+
+        for downloader_id, hashes in grouped.items():
+            remaining = list(hashes)
+            ordered_services = self._order_downloader_services(
+                active_services, downloader_id
+            )
+            had_query_error = False
+            last_error = ""
+
+            for service_name, service in ordered_services:
+                if not remaining:
+                    break
+                client = service.instance
+                try:
+                    torrents, error = client.get_torrents(ids=remaining)
+                except Exception as err:
+                    had_query_error = True
+                    last_error = f"下载器 {service_name} 查询异常：{err}"
+                    logger.warning(last_error)
+                    continue
+
+                if error:
+                    had_query_error = True
+                    last_error = f"下载器 {service_name} 查询种子失败"
+                    logger.warning(last_error)
+                    continue
+
+                found_lower = {
+                    extracted
+                    for torrent in (torrents or [])
+                    if (extracted := self._extract_torrent_hash(torrent))
+                }
+                matched = [item for item in remaining if item.lower() in found_lower]
+                if not matched:
+                    continue
+
+                try:
+                    deleted = client.delete_torrents(True, matched)
+                except Exception as err:
+                    return (
+                        False,
+                        deleted_count,
+                        missing_count,
+                        f"下载器 {service_name} 删除种子异常：{err}",
+                    )
+
+                if not deleted:
+                    return (
+                        False,
+                        deleted_count,
+                        missing_count,
+                        f"下载器 {service_name} 删除种子返回失败",
+                    )
+
+                deleted_count += len(matched)
+                matched_lower = {item.lower() for item in matched}
+                remaining = [item for item in remaining if item.lower() not in matched_lower]
+                logger.info(
+                    f"下载器 {service_name} 已删除 {len(matched)} 个种子及数据文件"
+                )
+
+            if remaining:
+                if had_query_error:
+                    return (
+                        False,
+                        deleted_count,
+                        missing_count,
+                        f"仍有 {len(remaining)} 个种子未能确认删除（{last_error}）",
+                    )
+                missing_count += len(remaining)
+                logger.warning(
+                    f"以下种子未在已启用的下载器中找到，跳过删种：{', '.join(remaining)}"
+                )
+
+        return True, deleted_count, missing_count, ""
+
+    @staticmethod
+    def _order_downloader_services(
+        active_services: List[Tuple[str, Any]], downloader_id: str
+    ) -> List[Tuple[str, Any]]:
+        """按数据库 downloader_id、默认下载器、其余下载器的优先级排序候选下载器。"""
+        target = downloader_id.strip().lower()
+
+        def _sort_key(item: Tuple[str, Any]) -> Tuple[int, int]:
+            """计算下载器候选排序键：精确匹配优先，其次默认下载器。"""
+            service_name, service = item
+            config = getattr(service, "config", None)
+            cfg_name = str(getattr(config, "name", "") or "").strip().lower()
+            is_exact = bool(target) and (
+                service_name.strip().lower() == target or cfg_name == target
+            )
+            is_default = bool(getattr(config, "default", False))
+            return (0 if is_exact else 1, 0 if is_default else 1)
+
+        return sorted(active_services, key=_sort_key)
+
+    @staticmethod
+    def _extract_torrent_hash(torrent: Any) -> str:
+        """兼容 qBittorrent/Transmission/rTorrent 种子对象，提取小写哈希字符串。"""
+        if isinstance(torrent, dict):
+            for key in ("hash", "hashString", "info_hash"):
+                value = torrent.get(key)
+                if value:
+                    return str(value).strip().lower()
+        for attr in ("hash", "hashString", "info_hash"):
+            value = getattr(torrent, attr, None)
+            if value:
+                return str(value).strip().lower()
+        return ""
+
+    def _reply_command(
+        self,
+        channel: Any,
+        user: Any,
+        title: str,
+        text: str,
+    ) -> None:
+        """向触发远程命令的用户发送反馈消息。"""
+        try:
+            self.post_message(
+                channel=channel,
+                title=title,
+                text=text,
+                userid=user,
+            )
+        except Exception as err:
+            logger.debug(f"发送命令反馈消息失败：{err}")
+
+    def _format_archive_reply(
+        self, bangumi_name: str, summary: Dict[str, Any]
+    ) -> Tuple[str, str]:
+        """将番剧归档清理执行摘要格式化为可读通知标题与正文。"""
+        status = summary.get("status")
+        if status == "ok":
+            return (
+                f"{self.plugin_name}处理完成",
+                (
+                    f"番剧：{bangumi_name}\n"
+                    f"上传 115：{summary.get('uploaded', 0)}/{summary.get('fetched', 0)}\n"
+                    f"归档番剧 ID：{summary.get('archived_bangumi_ids') or []}\n"
+                    f"禁用 RSS ID：{summary.get('disabled_rss_ids') or []}\n"
+                    f"删除种子：{summary.get('deleted_torrents', 0)} 个"
+                    f"（未找到 {summary.get('missing_torrents', 0)} 个）\n"
+                    f"数据库更新 status=2：{summary.get('updated_records', 0)} 条"
+                ),
+            )
+        if status == "busy":
+            return (
+                f"{self.plugin_name}任务繁忙",
+                f"当前有任务正在运行，请稍后重试番剧「{bangumi_name}」。",
+            )
+        if status == "not_found":
+            return (
+                f"{self.plugin_name}无匹配记录",
+                f"未找到番剧「{bangumi_name}」的待处理记录（status 为 0 或 1）。",
+            )
+        return (
+            f"{self.plugin_name}处理失败",
+            summary.get("error") or f"番剧「{bangumi_name}」处理失败（状态：{status}）。",
+        )
 
     def _parse_path_mappings(self, raw_text: str) -> List[Tuple[str, str]]:
         """解析多行「AB路径:MoviePilot路径」配置并按源路径前缀长度降序排列。"""

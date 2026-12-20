@@ -21,7 +21,7 @@ https://github.com/yufelix1/MoviePilot-Plugins
 
 ## AB115助手
 
-基于 AutoBangumi 的 `organized-records` 插件数据库，定时读取待处理整理记录，按配置的路径映射将本地番剧文件上传至 115 网盘指定目录（保留相对子目录结构），上传成功后自动回写记录状态。
+基于 AutoBangumi 的 `organized-records` 插件数据库，定时读取待处理整理记录，按配置的路径映射将本地番剧文件上传至 115 网盘指定目录（保留相对子目录结构），上传成功后自动回写记录状态；同时支持通过 `/ab <番剧名>` 远程命令按番剧全量上传至 115、调用 AutoBangumi REST API 归档番剧与禁用 RSS、删除下载器种子与数据文件并更新记录状态。
 
 ## 呀哈哈封面工坊
 
