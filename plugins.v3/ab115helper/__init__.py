@@ -26,7 +26,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "3.1.0"
+    plugin_version = "3.1.1"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -323,11 +323,7 @@ class AB115Helper(_PluginBase):
         self._reply_command(
             channel=channel,
             user=user,
-            title=f"{self.plugin_name}开始处理",
-            text=(
-                f"开始处理番剧「{bangumi_name}」："
-                "上传 115、归档、禁用 RSS、删除种子与数据文件并更新状态 ..."
-            ),
+            title=f"{self.plugin_name}开始处理"
         )
         summary = self.run_bangumi_archive(bangumi_name)
         title, text = self._format_archive_reply(bangumi_name, summary)
@@ -1051,7 +1047,7 @@ class AB115Helper(_PluginBase):
                     f"禁用 RSS ID：{summary.get('disabled_rss_ids') or []}\n"
                     f"删除种子：{summary.get('deleted_torrents', 0)} 个"
                     f"（未找到 {summary.get('missing_torrents', 0)} 个）\n"
-                    f"数据库更新 status=2：{summary.get('updated_records', 0)} 条"
+                    f"数据库更新：{summary.get('updated_records', 0)} 条"
                 ),
             )
         if status == "busy":
