@@ -1,3 +1,4 @@
+import re
 import sqlite3
 import threading
 from datetime import datetime, timedelta
@@ -26,7 +27,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "3.1.2"
+    plugin_version = "3.1.3"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -309,7 +310,8 @@ class AB115Helper(_PluginBase):
 
         channel = event_data.get("channel")
         user = event_data.get("user")
-        bangumi_name = str(event_data.get("arg_str") or "").strip()
+        raw_arg = str(event_data.get("arg_str") or "").strip()
+        bangumi_name = self._normalize_bangumi_name(raw_arg)
         if not bangumi_name:
             logger.warning("收到 /ab 命令但未提供番剧名称")
             self.post_message(
@@ -319,6 +321,9 @@ class AB115Helper(_PluginBase):
                 userid=user,
             )
             return
+
+        if bangumi_name != raw_arg:
+            logger.info(f"番剧名称已清洗：{raw_arg} -> {bangumi_name}")
 
         self.post_message(
             channel=channel,
@@ -350,7 +355,7 @@ class AB115Helper(_PluginBase):
         self, bangumi_name: str, now: Optional[datetime] = None
     ) -> Dict[str, Any]:
         """按番剧名称执行全量上传 115、AB 归档、禁用 RSS、删除种子与数据文件并标记 status=2。"""
-        clean_name = str(bangumi_name or "").strip()
+        clean_name = self._normalize_bangumi_name(bangumi_name)
         lock = self._get_lock()
         if not lock.acquire(blocking=False):
             logger.warning(f"当前有任务正在运行，跳过番剧「{clean_name}」的归档清理")
@@ -835,6 +840,42 @@ class AB115Helper(_PluginBase):
         return f"{base}/{endpoint.lstrip('/')}"
 
     @staticmethod
+    def _normalize_bangumi_name(raw_name: str) -> str:
+        """清洗番剧名称，剥离 Telegram 富文本链接、Markdown/HTML 超链接及附带 URL。"""
+        text = str(raw_name or "").replace("\u200b", "").replace("\ufeff", "").strip()
+        if not text:
+            return ""
+        # 剥离 HTML <a> 标签，仅保留可见文本
+        text = re.sub(
+            r"<a\b[^>]*>(.*?)</a>",
+            r"\1",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        # 剥离 Markdown 链接 [番剧名](https://...)，仅保留标题文本
+        text = re.sub(
+            r"\[([^\]]+)\]\(\s*https?://[^\s)]+\s*\)",
+            r"\1",
+            text,
+            flags=re.IGNORECASE,
+        )
+        # 剥离 Telegram text_link 展开后的附带链接，如 番剧名(http://...) 或 番剧名（http://...）
+        text = re.sub(
+            r"\s*[(\[（<]\s*https?://[^\s)\]）>]+\s*[)\]）>]",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        # 剥离空白分隔的裸 URL 或整段裸 URL
+        text = re.sub(
+            r"(?:^|\s+)https?://\S+",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        return text.strip()
+
+    @staticmethod
     def _normalize_ab_url(raw_url: str) -> str:
         """规范化 AutoBangumi 地址，去除首尾空白及多余尾部斜杠。"""
         return str(raw_url or "").strip().rstrip("/")
@@ -1045,7 +1086,7 @@ class AB115Helper(_PluginBase):
         if status == "not_found":
             return (
                 f"{self.plugin_name}无匹配记录",
-                f"未找到番剧「{bangumi_name}」的待处理记录（status 为 0 或 1）。",
+                f"未找到番剧「{bangumi_name}」的待处理记录。",
             )
         return (
             f"{self.plugin_name}处理失败",
