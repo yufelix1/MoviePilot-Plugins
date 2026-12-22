@@ -26,7 +26,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "3.1.1"
+    plugin_version = "3.1.2"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -312,22 +312,27 @@ class AB115Helper(_PluginBase):
         bangumi_name = str(event_data.get("arg_str") or "").strip()
         if not bangumi_name:
             logger.warning("收到 /ab 命令但未提供番剧名称")
-            self._reply_command(
+            self.post_message(
                 channel=channel,
-                user=user,
                 title=f"{self.plugin_name}命令参数缺失",
                 text=f"请指定番剧名称，例如：{self.COMMAND_NAME} JOJO的奇妙冒险",
+                userid=user,
             )
             return
 
-        self._reply_command(
+        self.post_message(
             channel=channel,
-            user=user,
-            title=f"{self.plugin_name}开始处理"
+            title=f"{self.plugin_name}开始处理",
+            userid=user,
         )
         summary = self.run_bangumi_archive(bangumi_name)
         title, text = self._format_archive_reply(bangumi_name, summary)
-        self._reply_command(channel=channel, user=user, title=title, text=text)
+        self.post_message(
+            channel=channel,
+            title=title,
+            text=text,
+            userid=user,
+        )
 
     def run_upload(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         """执行一次批量读取待处理记录、上传至 115 并更新数据库状态的任务。"""
@@ -1013,24 +1018,6 @@ class AB115Helper(_PluginBase):
             if value:
                 return str(value).strip().lower()
         return ""
-
-    def _reply_command(
-        self,
-        channel: Any,
-        user: Any,
-        title: str,
-        text: str,
-    ) -> None:
-        """向触发远程命令的用户发送反馈消息。"""
-        try:
-            self.post_message(
-                channel=channel,
-                title=title,
-                text=text,
-                userid=user,
-            )
-        except Exception as err:
-            logger.debug(f"发送命令反馈消息失败：{err}")
 
     def _format_archive_reply(
         self, bangumi_name: str, summary: Dict[str, Any]
