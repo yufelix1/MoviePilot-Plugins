@@ -27,7 +27,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "3.1.3"
+    plugin_version = "3.1.4"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -592,12 +592,13 @@ class AB115Helper(_PluginBase):
             logger.error(summary["error"])
             return summary
 
+        missing_torrents = summary.get("missing_torrents", 0) or 0
+        missing_suffix = f"（未找到 {missing_torrents} 个）" if missing_torrents > 0 else ""
         logger.info(
             f"番剧「{bangumi_name}」处理完成：上传 {summary['uploaded']} 个，"
             f"归档番剧 {summary['archived_bangumi_ids']}，"
             f"禁用 RSS {summary['disabled_rss_ids']}，"
-            f"删除种子 {summary['deleted_torrents']} 个"
-            f"（未找到 {summary['missing_torrents']} 个），"
+            f"删除种子 {summary['deleted_torrents']} 个{missing_suffix}，"
             f"更新状态为 2 共 {summary['updated_records']} 条"
         )
         return summary
@@ -1066,6 +1067,10 @@ class AB115Helper(_PluginBase):
         """将番剧归档清理执行摘要格式化为可读通知标题与正文。"""
         status = summary.get("status")
         if status == "ok":
+            missing_torrents = summary.get("missing_torrents", 0) or 0
+            missing_suffix = (
+                f"（未找到 {missing_torrents} 个）" if missing_torrents > 0 else ""
+            )
             return (
                 f"{self.plugin_name}处理完成",
                 (
@@ -1073,8 +1078,7 @@ class AB115Helper(_PluginBase):
                     f"上传 115：{summary.get('uploaded', 0)}/{summary.get('fetched', 0)}\n"
                     f"归档番剧 ID：{summary.get('archived_bangumi_ids') or []}\n"
                     f"禁用 RSS ID：{summary.get('disabled_rss_ids') or []}\n"
-                    f"删除种子：{summary.get('deleted_torrents', 0)} 个"
-                    f"（未找到 {summary.get('missing_torrents', 0)} 个）\n"
+                    f"删除种子：{summary.get('deleted_torrents', 0)} 个{missing_suffix}\n"
                     f"数据库更新：{summary.get('updated_records', 0)} 条"
                 ),
             )
