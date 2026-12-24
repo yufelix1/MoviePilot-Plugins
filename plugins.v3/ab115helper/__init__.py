@@ -1,6 +1,7 @@
 import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
@@ -27,7 +28,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "3.1.4"
+    plugin_version = "3.1.5"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -51,6 +52,9 @@ class AB115Helper(_PluginBase):
     SQLITE_TIMEOUT: int = 10
     # AutoBangumi REST API 请求超时时间（秒）
     HTTP_TIMEOUT: int = 15
+    # 删种后等待下载器删除数据文件的最长时间与轮询间隔（秒），超时后仍只删除空目录
+    DIR_CLEANUP_WAIT_SECONDS: float = 10
+    DIR_CLEANUP_POLL_SECONDS: float = 0.5
 
     # 运行时配置状态
     _enabled: bool = False
@@ -478,6 +482,7 @@ class AB115Helper(_PluginBase):
             "deleted_torrents": 0,
             "missing_torrents": 0,
             "updated_records": 0,
+            "removed_dirs": 0,
             "error": "",
         }
 
@@ -592,6 +597,8 @@ class AB115Helper(_PluginBase):
             logger.error(summary["error"])
             return summary
 
+        summary["removed_dirs"] = self._remove_empty_local_dirs(file_paths)
+
         missing_torrents = summary.get("missing_torrents", 0) or 0
         missing_suffix = f"（未找到 {missing_torrents} 个）" if missing_torrents > 0 else ""
         logger.info(
@@ -599,9 +606,84 @@ class AB115Helper(_PluginBase):
             f"归档番剧 {summary['archived_bangumi_ids']}，"
             f"禁用 RSS {summary['disabled_rss_ids']}，"
             f"删除种子 {summary['deleted_torrents']} 个{missing_suffix}，"
+            f"清理空目录 {summary['removed_dirs']} 个，"
             f"更新状态为 2 共 {summary['updated_records']} 条"
         )
         return summary
+
+    def _remove_empty_local_dirs(self, db_file_paths: List[str]) -> int:
+        """删种后自深向浅删除记录所在的空目录（如 Season 1 及番剧目录），路径映射目录及其上级永不删除，返回删除数量。"""
+        # 所有路径映射的 MoviePilot 目录及其上级目录均受保护，即使为空也不删除
+        protected: set[Path] = set()
+        for _, mp_prefix in self._path_mappings:
+            mp_root = self._resolve_local_dir(mp_prefix)
+            if mp_root is None:
+                continue
+            protected.add(mp_root)
+            protected.update(mp_root.parents)
+
+        targets: List[Tuple[Path, Path]] = []
+        for db_file_path in db_file_paths:
+            mapped = self._map_file_path(db_file_path)
+            if not mapped:
+                continue
+            local_path, rel_path = mapped
+            # 含 . 或 .. 的相对路径可能越出映射目录，直接跳过
+            if any(part in (".", "..") for part in rel_path.parts):
+                logger.warning(f"{db_file_path} 含有相对路径片段，跳过空目录清理")
+                continue
+            mapping_root = local_path
+            for _ in rel_path.parts:
+                mapping_root = mapping_root.parent
+            resolved_root = self._resolve_local_dir(str(mapping_root))
+            if resolved_root is None:
+                continue
+            targets.append((local_path, resolved_root))
+        if not targets:
+            return 0
+
+        # 下载器删除数据文件可能是异步的，等待文件消失后再检查目录
+        deadline = time.monotonic() + max(float(self.DIR_CLEANUP_WAIT_SECONDS), 0.0)
+        while any(path.exists() for path, _ in targets) and time.monotonic() < deadline:
+            time.sleep(max(float(self.DIR_CLEANUP_POLL_SECONDS), 0.05))
+
+        candidates: set[Path] = set()
+        for local_path, mapping_root in targets:
+            current = self._resolve_local_dir(str(local_path.parent))
+            # 仅清理严格位于映射目录之下的子目录
+            while (
+                current is not None
+                and current != mapping_root
+                and mapping_root in current.parents
+                and current not in protected
+            ):
+                candidates.add(current)
+                current = current.parent
+
+        removed = 0
+        # 按路径深度降序处理，保证子目录先于父目录删除
+        for dir_path in sorted(candidates, key=lambda item: len(item.parts), reverse=True):
+            try:
+                if dir_path.is_symlink() or not dir_path.is_dir():
+                    continue
+                if any(dir_path.iterdir()):
+                    logger.debug(f"{dir_path} 不是空目录，保留")
+                    continue
+                dir_path.rmdir()
+            except OSError as err:
+                logger.warning(f"删除空目录 {dir_path} 失败：{err}")
+                continue
+            removed += 1
+            logger.info(f"{dir_path} 已无文件，已删除空目录")
+        return removed
+
+    @staticmethod
+    def _resolve_local_dir(raw_path: str) -> Optional[Path]:
+        """将本地目录路径规范化为绝对真实路径（解析 .. 与符号链接），失败时返回 None。"""
+        try:
+            return Path(raw_path).resolve(strict=False)
+        except (OSError, RuntimeError):
+            return None
 
     def _upload_file_paths(
         self,
@@ -1071,6 +1153,10 @@ class AB115Helper(_PluginBase):
             missing_suffix = (
                 f"（未找到 {missing_torrents} 个）" if missing_torrents > 0 else ""
             )
+            removed_dirs = summary.get("removed_dirs", 0) or 0
+            removed_dirs_line = (
+                f"清理空目录：{removed_dirs} 个\n" if removed_dirs > 0 else ""
+            )
             return (
                 f"{self.plugin_name}处理完成",
                 (
@@ -1079,6 +1165,7 @@ class AB115Helper(_PluginBase):
                     f"归档番剧 ID：{summary.get('archived_bangumi_ids') or []}\n"
                     f"禁用 RSS ID：{summary.get('disabled_rss_ids') or []}\n"
                     f"删除种子：{summary.get('deleted_torrents', 0)} 个{missing_suffix}\n"
+                    f"{removed_dirs_line}"
                     f"数据库更新：{summary.get('updated_records', 0)} 条"
                 ),
             )
