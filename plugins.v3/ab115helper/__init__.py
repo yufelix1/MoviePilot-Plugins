@@ -28,7 +28,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "3.1.5"
+    plugin_version = "3.1.6"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -702,7 +702,7 @@ class AB115Helper(_PluginBase):
         for db_file_path in file_paths:
             mapped = self._map_file_path(db_file_path)
             if not mapped:
-                logger.warning(f"{db_file_path} 未匹配到路径映射，跳过上传")
+                logger.warning(f"{db_file_path} 未匹配到路径映射或路径越界，跳过上传")
                 summary["skipped"] += 1
                 continue
 
@@ -715,6 +715,13 @@ class AB115Helper(_PluginBase):
             logger.info(f"正在上传 {local_path.name} ...")
 
             target_dir_posix = self._build_remote_dir_path(self._upload_dir, rel_path)
+            if not self._is_remote_dir_inside(target_dir_posix, self._upload_dir):
+                logger.warning(
+                    f"{local_path.name} 的 115 目标目录 {target_dir_posix} "
+                    f"越出上传目录 {self._upload_dir}，跳过上传"
+                )
+                summary["skipped"] += 1
+                continue
             remote_file_posix = str(PurePosixPath(target_dir_posix) / local_path.name)
             target_dir_item = self._ensure_remote_dir(
                 storage_chain=storage_chain,
@@ -1235,7 +1242,7 @@ class AB115Helper(_PluginBase):
         return text.rstrip("/")
 
     def _map_file_path(self, db_file_path: str) -> Optional[Tuple[Path, PurePosixPath]]:
-        """将数据库中的 AB 路径转换为 MoviePilot 本地路径，并返回相对子路径。"""
+        """将数据库中的 AB 路径转换为 MoviePilot 本地路径并返回相对子路径，越出映射目录的路径一律拒绝。"""
         normalized_src = str(db_file_path or "").strip().replace("\\", "/")
         if not normalized_src:
             return None
@@ -1244,7 +1251,7 @@ class AB115Helper(_PluginBase):
             rel_str: Optional[str] = None
             if ab_prefix == "/":
                 if normalized_src.startswith("/"):
-                    rel_str = normalized_src.lstrip("/")
+                    rel_str = normalized_src
             elif normalized_src == ab_prefix:
                 rel_str = ""
             elif normalized_src.startswith(f"{ab_prefix}/"):
@@ -1253,16 +1260,47 @@ class AB115Helper(_PluginBase):
             if rel_str is None:
                 continue
 
-            rel_path = PurePosixPath(rel_str)
-            if not rel_str or rel_path.name == "":
+            # 合并重复斜杠、去除开头斜杠与 . 片段，避免相对路径被当作绝对路径拼接
+            segments = [seg for seg in rel_str.split("/") if seg and seg != "."]
+            if not segments:
+                return None
+            if ".." in segments:
+                logger.warning(f"{db_file_path} 含有 .. 路径片段，可能越出映射目录，已拒绝")
                 return None
 
-            local_posix = (
-                f"/{rel_str}" if mp_prefix == "/" else f"{mp_prefix}/{rel_str}"
-            )
-            return Path(local_posix), rel_path
+            mp_root = Path(mp_prefix)
+            local_path = mp_root.joinpath(*segments)
+            # 解析符号链接后仍须严格位于映射目录之内
+            if not self._is_local_path_inside(local_path, mp_root):
+                logger.warning(
+                    f"{db_file_path} 映射后的本地路径 {local_path} 越出映射目录 {mp_root}"
+                    "（可能经由符号链接），已拒绝"
+                )
+                return None
+            return local_path, PurePosixPath(*segments)
 
         return None
+
+    @staticmethod
+    def _is_local_path_inside(path: Path, root: Path) -> bool:
+        """判断本地路径解析 .. 与符号链接后是否严格位于根目录之内。"""
+        try:
+            resolved_path = path.resolve(strict=False)
+            resolved_root = root.resolve(strict=False)
+        except (OSError, RuntimeError):
+            return False
+        return resolved_root in resolved_path.parents
+
+    @staticmethod
+    def _is_remote_dir_inside(target_dir: str, upload_dir: str) -> bool:
+        """判断 115 目标目录是否位于上传目录（含其本身）之内，且不含 . 或 .. 片段。"""
+        target = PurePosixPath(str(target_dir or ""))
+        base = PurePosixPath(str(upload_dir or ""))
+        if not target.is_absolute() or not base.is_absolute():
+            return False
+        if any(part in (".", "..") for part in target.parts):
+            return False
+        return target == base or base in target.parents
 
     @staticmethod
     def _build_remote_dir_path(upload_dir: str, rel_path: PurePosixPath) -> str:
