@@ -4,6 +4,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytz
@@ -28,7 +29,7 @@ class AB115Helper(_PluginBase):
     plugin_name = "AB115助手"
     plugin_desc = "AutoBangumi 联动 MoviePilot 自动化管理 115 网盘。"
     plugin_icon = "https://raw.githubusercontent.com/yufelix1/MoviePilot-Plugins/main/icons/AutoBangumi.png"
-    plugin_version = "3.1.6"
+    plugin_version = "3.1.7"
     plugin_author = "yufelix"
     plugin_config_prefix = "ab115helper_"
     author_url = "https://github.com/yufelix1"
@@ -461,7 +462,13 @@ class AB115Helper(_PluginBase):
             logger.info("没有待上传的文件")
             return summary
 
-        self._upload_file_paths(db_path=db_path, file_paths=pending_paths, summary=summary, now=now)
+        self._upload_file_paths(
+            db_path=db_path,
+            file_paths=pending_paths,
+            summary=summary,
+            now=now,
+            defer_failed=True,
+        )
         return summary
 
     def _execute_bangumi_archive(
@@ -475,6 +482,7 @@ class AB115Helper(_PluginBase):
             "run_time": run_dt.strftime("%Y-%m-%d %H:%M:%S"),
             "fetched": 0,
             "uploaded": 0,
+            "already_uploaded": 0,
             "skipped": 0,
             "failed": 0,
             "archived_bangumi_ids": [],
@@ -535,7 +543,17 @@ class AB115Helper(_PluginBase):
             return summary
 
         file_paths = [str(record["file_path"]) for record in records]
-        self._upload_file_paths(db_path=db_path, file_paths=file_paths, summary=summary, now=now)
+        # status=1 的记录此前已上传成功，本地文件不存在时无需重传，避免归档流程永久中止
+        uploaded_paths = {
+            str(record["file_path"]) for record in records if record.get("status") == 1
+        }
+        self._upload_file_paths(
+            db_path=db_path,
+            file_paths=file_paths,
+            summary=summary,
+            now=now,
+            uploaded_paths=uploaded_paths,
+        )
 
         if summary["failed"] > 0 or summary["skipped"] > 0:
             summary["status"] = "upload_incomplete"
@@ -544,6 +562,15 @@ class AB115Helper(_PluginBase):
                 f"（成功 {summary['uploaded']}，跳过 {summary['skipped']}，失败 {summary['failed']}），"
                 "已中止后续归档、禁用 RSS 与删种操作"
             )
+            logger.error(summary["error"])
+            return summary
+
+        # 归档 AB 之前先确认种子所在下载器可用，离线时不执行任何归档与删种操作
+        torrent_targets = self._collect_torrent_targets(records)
+        located, missing, err_msg = self._locate_torrents(torrent_targets)
+        if err_msg:
+            summary["status"] = "downloader_unavailable"
+            summary["error"] = f"{err_msg}，已中止番剧「{bangumi_name}」的归档、禁用 RSS 与删种操作"
             logger.error(summary["error"])
             return summary
 
@@ -569,9 +596,8 @@ class AB115Helper(_PluginBase):
                 return summary
             summary["disabled_rss_ids"].append(rss_id)
 
-        torrent_targets = self._collect_torrent_targets(records)
         ok, deleted_count, missing_count, err_msg = self._delete_torrents_with_files(
-            torrent_targets
+            located, missing
         )
         summary["deleted_torrents"] = deleted_count
         summary["missing_torrents"] = missing_count
@@ -691,25 +717,47 @@ class AB115Helper(_PluginBase):
         file_paths: List[str],
         summary: Dict[str, Any],
         now: Optional[datetime] = None,
+        uploaded_paths: Optional[set[str]] = None,
+        defer_failed: bool = False,
     ) -> None:
-        """按当前路径映射依次上传给定文件列表至 115，并在每条成功后更新 status=1。"""
+        """依次上传给定文件至 115 并更新 status=1；uploaded_paths 中本地文件已不存在的记录视为已完成。"""
         total = len(file_paths)
         logger.info(f"开始上传队列处理，当前共 {total} 个文件 ...")
 
         storage_chain = StorageChain()
         dir_cache: Dict[str, FileItem] = {}
+        defer_updated_at: Optional[str] = None
+
+        def _defer_record(target_path: str) -> None:
+            """定时上传模式下将跳过或失败的 status=0 记录沉到队列末尾，避免阻塞后续新剧集。"""
+            nonlocal defer_updated_at
+            if not defer_failed:
+                return
+            try:
+                if defer_updated_at is None:
+                    base_ts = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+                    defer_updated_at = self._compute_defer_updated_at(db_path, base_ts)
+                self._touch_pending_record(db_path, target_path, defer_updated_at)
+            except sqlite3.Error as err:
+                logger.warning(f"更新 {target_path} 重试排序时间失败：{err}")
 
         for db_file_path in file_paths:
             mapped = self._map_file_path(db_file_path)
             if not mapped:
                 logger.warning(f"{db_file_path} 未匹配到路径映射或路径越界，跳过上传")
                 summary["skipped"] += 1
+                _defer_record(db_file_path)
                 continue
 
             local_path, rel_path = mapped
             if not local_path.is_file():
+                if uploaded_paths and db_file_path in uploaded_paths:
+                    logger.info(f"{local_path} 文件不存在，但此前已上传，无需重新上传")
+                    summary["already_uploaded"] += 1
+                    continue
                 logger.warning(f"{local_path} 文件不存在，跳过上传")
                 summary["skipped"] += 1
+                _defer_record(db_file_path)
                 continue
 
             logger.info(f"正在上传 {local_path.name} ...")
@@ -721,6 +769,7 @@ class AB115Helper(_PluginBase):
                     f"越出上传目录 {self._upload_dir}，跳过上传"
                 )
                 summary["skipped"] += 1
+                _defer_record(db_file_path)
                 continue
             remote_file_posix = str(PurePosixPath(target_dir_posix) / local_path.name)
             target_dir_item = self._ensure_remote_dir(
@@ -734,6 +783,7 @@ class AB115Helper(_PluginBase):
                     f"【{self.DEFAULT_STORAGE}】{target_dir_posix}"
                 )
                 summary["failed"] += 1
+                _defer_record(db_file_path)
                 continue
 
             target_storage = getattr(target_dir_item, "storage", None) or self.DEFAULT_STORAGE
@@ -750,11 +800,13 @@ class AB115Helper(_PluginBase):
             except Exception as err:
                 logger.error(f"{local_path.name} 上传失败：{err}")
                 summary["failed"] += 1
+                _defer_record(db_file_path)
                 continue
 
             if not uploaded_item:
                 logger.error(f"{local_path.name} 上传失败：115 未返回文件信息")
                 summary["failed"] += 1
+                _defer_record(db_file_path)
                 continue
 
             updated_at = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
@@ -779,9 +831,11 @@ class AB115Helper(_PluginBase):
             summary["uploaded"] += 1
             logger.info(f"{local_path.name} 上传完成")
 
+        already_uploaded = summary.get("already_uploaded", 0) or 0
+        already_text = f"此前已上传 {already_uploaded} 个，" if already_uploaded > 0 else ""
         logger.info(
             f"上传队列处理完成，共 {summary['fetched']} 个文件，"
-            f"成功 {summary['uploaded']} 个，"
+            f"成功 {summary['uploaded']} 个，{already_text}"
             f"跳过 {summary['skipped']} 个，"
             f"失败 {summary['failed']} 个"
         )
@@ -793,17 +847,52 @@ class AB115Helper(_PluginBase):
         return conn
 
     def _fetch_pending_file_paths(self, db_path: Path, limit: int) -> List[str]:
-        """读取数据库中最早的待处理记录，仅返回 file_path 字段列表。"""
+        """按 updated_at 升序读取最早待处理记录（支持失败沉底轮转），仅返回 file_path 字段列表。"""
         sql = (
             f"SELECT file_path FROM {self.TABLE_NAME} "
             "WHERE status = 0 "
-            "ORDER BY created_at ASC, rowid ASC "
+            "ORDER BY updated_at ASC, created_at ASC, rowid ASC "
             "LIMIT ?"
         )
         conn = self._connect_sqlite(db_path)
         try:
             cursor = conn.execute(sql, (limit,))
             return [str(row[0]) for row in cursor.fetchall() if row and row[0]]
+        finally:
+            conn.close()
+
+    def _compute_defer_updated_at(self, db_path: Path, base_updated_at: str) -> str:
+        """计算失败沉底时间戳：保证严格晚于当前所有待处理记录的 updated_at，兼容时区差异与同秒重试。"""
+        sql = (
+            "SELECT COALESCE("
+            "CASE WHEN MAX(updated_at) >= ? "
+            "THEN datetime(MAX(updated_at), '+1 second') "
+            "ELSE ? END, ?"
+            f") FROM {self.TABLE_NAME} WHERE status = 0"
+        )
+        conn = self._connect_sqlite(db_path)
+        try:
+            row = conn.execute(
+                sql, (base_updated_at, base_updated_at, base_updated_at)
+            ).fetchone()
+            return str(row[0]) if row and row[0] else base_updated_at
+        finally:
+            conn.close()
+
+    def _touch_pending_record(
+        self, db_path: Path, file_path: str, updated_at: str
+    ) -> int:
+        """保持 status=0 不变，仅后移 updated_at 使跳过或失败记录沉到队列末尾。"""
+        sql = (
+            f"UPDATE {self.TABLE_NAME} "
+            "SET updated_at = ? "
+            "WHERE file_path = ? AND status = 0"
+        )
+        conn = self._connect_sqlite(db_path)
+        try:
+            cursor = conn.execute(sql, (updated_at, file_path))
+            conn.commit()
+            return cursor.rowcount
         finally:
             conn.close()
 
@@ -1012,125 +1101,159 @@ class AB115Helper(_PluginBase):
             targets.append((torrent_hash, downloader_id))
         return targets
 
-    def _delete_torrents_with_files(
+    def _locate_torrents(
         self, torrent_targets: List[Tuple[str, str]]
-    ) -> Tuple[bool, int, int, str]:
-        """通过 MoviePilot 下载器删除指定种子及其数据文件，返回 (是否成功, 已删数, 未找到数, 错误信息)。"""
+    ) -> Tuple[List[Tuple[str, Any, List[str]]], List[str], str]:
+        """
+        查询种子所在下载器，返回 (待删除列表 [(下载器名, 客户端, 哈希列表)], 未找到的哈希, 错误信息)。
+
+        记录的下载器离线或查询失败时返回错误；它在线且确认无此种子时，其他下载器离线不影响结果。
+        记录的下载器不在 MoviePilot 中时，未找到种子且有任一下载器不可用即返回错误。
+        """
         if not torrent_targets:
-            return True, 0, 0, ""
+            return [], [], ""
 
-        raw_services = DownloaderHelper().get_services() or {}
-        active_services: List[Tuple[str, Any]] = []
-        for service_name, service in raw_services.items():
-            instance = getattr(service, "instance", None)
-            if not instance:
-                continue
-            is_inactive = getattr(instance, "is_inactive", None)
-            if callable(is_inactive) and is_inactive():
-                logger.warning(f"下载器 {service_name} 未连接，跳过")
-                continue
-            active_services.append((str(service_name), service))
-
-        if not active_services:
-            return False, 0, 0, "未找到可用的下载器实例"
+        helper = DownloaderHelper()
+        services: List[Tuple[str, Any]] = [
+            (str(name), service)
+            for name, service in (helper.get_services() or {}).items()
+            if getattr(service, "instance", None)
+        ]
+        # 已启用但初始化失败的下载器不会出现在运行实例中，同样视为不可用
+        running_names = {name for name, _ in services}
+        services.extend(
+            (str(name), SimpleNamespace(instance=None, config=config))
+            for name, config in (helper.get_configs() or {}).items()
+            if str(name) not in running_names
+        )
+        if not services:
+            return [], [], "未找到可用的下载器实例"
 
         grouped: Dict[str, List[str]] = {}
         for torrent_hash, downloader_id in torrent_targets:
             grouped.setdefault(downloader_id, []).append(torrent_hash)
 
-        deleted_count = 0
-        missing_count = 0
-
+        located: List[Tuple[str, Any, List[str]]] = []
+        missing: List[str] = []
         for downloader_id, hashes in grouped.items():
             remaining = list(hashes)
-            ordered_services = self._order_downloader_services(
-                active_services, downloader_id
-            )
-            had_query_error = False
-            last_error = ""
+            unavailable: List[str] = []
+            has_recorded = False
 
-            for service_name, service in ordered_services:
+            for service_name, service in self._order_downloader_services(
+                services, downloader_id
+            ):
                 if not remaining:
                     break
-                client = service.instance
-                try:
-                    torrents, error = client.get_torrents(ids=remaining)
-                except Exception as err:
-                    had_query_error = True
-                    last_error = f"下载器 {service_name} 查询异常：{err}"
-                    logger.warning(last_error)
-                    continue
-
-                if error:
-                    had_query_error = True
-                    last_error = f"下载器 {service_name} 查询种子失败"
-                    logger.warning(last_error)
-                    continue
-
-                found_lower = {
-                    extracted
-                    for torrent in (torrents or [])
-                    if (extracted := self._extract_torrent_hash(torrent))
-                }
-                matched = [item for item in remaining if item.lower() in found_lower]
-                if not matched:
-                    continue
-
-                try:
-                    deleted = client.delete_torrents(True, matched)
-                except Exception as err:
-                    return (
-                        False,
-                        deleted_count,
-                        missing_count,
-                        f"下载器 {service_name} 删除种子异常：{err}",
-                    )
-
-                if not deleted:
-                    return (
-                        False,
-                        deleted_count,
-                        missing_count,
-                        f"下载器 {service_name} 删除种子返回失败",
-                    )
-
-                deleted_count += len(matched)
-                matched_lower = {item.lower() for item in matched}
-                remaining = [item for item in remaining if item.lower() not in matched_lower]
-                logger.info(
-                    f"下载器 {service_name} 已删除 {len(matched)} 个种子及数据文件"
+                is_recorded = self._is_recorded_downloader(
+                    service_name, service, downloader_id
                 )
+                has_recorded = has_recorded or is_recorded
+                found = self._query_torrent_hashes(service_name, service.instance, remaining)
+                if found is None:
+                    if is_recorded:
+                        return [], [], f"下载器 {service_name} 离线或查询失败"
+                    unavailable.append(service_name)
+                    continue
 
-            if remaining:
-                if had_query_error:
+                matched = [item for item in remaining if item.lower() in found]
+                if matched:
+                    located.append((service_name, service.instance, matched))
+                    remaining = [item for item in remaining if item.lower() not in found]
+
+            if remaining and unavailable and not has_recorded:
+                return (
+                    [],
+                    [],
+                    f"下载器 {'、'.join(unavailable)} 离线或查询失败，"
+                    f"有 {len(remaining)} 个种子无法确认所在下载器",
+                )
+            missing.extend(remaining)
+
+        return located, missing, ""
+
+    def _query_torrent_hashes(
+        self, service_name: str, client: Any, hashes: List[str]
+    ) -> Optional[set[str]]:
+        """查询下载器中存在的种子哈希（小写），下载器离线或查询失败时返回 None。"""
+        is_inactive = getattr(client, "is_inactive", None)
+        try:
+            if not client or (callable(is_inactive) and is_inactive()):
+                logger.warning(f"下载器 {service_name} 未连接")
+                return None
+            torrents, error = client.get_torrents(ids=hashes)
+        except Exception as err:
+            logger.warning(f"下载器 {service_name} 查询异常：{err}")
+            return None
+        if error:
+            logger.warning(f"下载器 {service_name} 查询种子失败")
+            return None
+        return {
+            extracted
+            for torrent in (torrents or [])
+            if (extracted := self._extract_torrent_hash(torrent))
+        }
+
+    def _delete_torrents_with_files(
+        self, located: List[Tuple[str, Any, List[str]]], missing: List[str]
+    ) -> Tuple[bool, int, int, str]:
+        """删除归档前已定位的种子及其数据文件，返回 (是否成功, 已删数, 未找到数, 错误信息)。"""
+        deleted_count = 0
+        for service_name, client, hashes in located:
+            is_inactive = getattr(client, "is_inactive", None)
+            try:
+                if not client or (callable(is_inactive) and is_inactive()):
                     return (
                         False,
                         deleted_count,
-                        missing_count,
-                        f"仍有 {len(remaining)} 个种子未能确认删除（{last_error}）",
+                        len(missing),
+                        f"下载器 {service_name} 未连接",
                     )
-                missing_count += len(remaining)
-                logger.warning(
-                    f"以下种子未在已启用的下载器中找到，跳过删种：{', '.join(remaining)}"
+                deleted = client.delete_torrents(True, hashes)
+            except Exception as err:
+                return (
+                    False,
+                    deleted_count,
+                    len(missing),
+                    f"下载器 {service_name} 删除种子异常：{err}",
                 )
+            if not deleted:
+                return (
+                    False,
+                    deleted_count,
+                    len(missing),
+                    f"下载器 {service_name} 删除种子返回失败",
+                )
+            deleted_count += len(hashes)
+            logger.info(f"下载器 {service_name} 已删除 {len(hashes)} 个种子及数据文件")
 
-        return True, deleted_count, missing_count, ""
+        if missing:
+            logger.warning(
+                f"以下种子未在已启用的下载器中找到，跳过删种：{', '.join(missing)}"
+            )
+        return True, deleted_count, len(missing), ""
 
     @staticmethod
+    def _is_recorded_downloader(service_name: str, service: Any, downloader_id: str) -> bool:
+        """判断下载器是否为数据库 downloader_id 记录的下载器（忽略大小写匹配名称）。"""
+        target = downloader_id.strip().lower()
+        config_name = str(getattr(getattr(service, "config", None), "name", "") or "")
+        return bool(target) and target in (
+            service_name.strip().lower(),
+            config_name.strip().lower(),
+        )
+
+    @classmethod
     def _order_downloader_services(
-        active_services: List[Tuple[str, Any]], downloader_id: str
+        cls, active_services: List[Tuple[str, Any]], downloader_id: str
     ) -> List[Tuple[str, Any]]:
         """按数据库 downloader_id、默认下载器、其余下载器的优先级排序候选下载器。"""
-        target = downloader_id.strip().lower()
 
         def _sort_key(item: Tuple[str, Any]) -> Tuple[int, int]:
             """计算下载器候选排序键：精确匹配优先，其次默认下载器。"""
             service_name, service = item
             config = getattr(service, "config", None)
-            cfg_name = str(getattr(config, "name", "") or "").strip().lower()
-            is_exact = bool(target) and (
-                service_name.strip().lower() == target or cfg_name == target
-            )
+            is_exact = cls._is_recorded_downloader(service_name, service, downloader_id)
             is_default = bool(getattr(config, "default", False))
             return (0 if is_exact else 1, 0 if is_default else 1)
 
@@ -1160,6 +1283,10 @@ class AB115Helper(_PluginBase):
             missing_suffix = (
                 f"（未找到 {missing_torrents} 个）" if missing_torrents > 0 else ""
             )
+            already_uploaded = summary.get("already_uploaded", 0) or 0
+            already_suffix = (
+                f"（此前已上传 {already_uploaded} 个）" if already_uploaded > 0 else ""
+            )
             removed_dirs = summary.get("removed_dirs", 0) or 0
             removed_dirs_line = (
                 f"清理空目录：{removed_dirs} 个\n" if removed_dirs > 0 else ""
@@ -1168,7 +1295,7 @@ class AB115Helper(_PluginBase):
                 f"{self.plugin_name}处理完成",
                 (
                     f"番剧：{bangumi_name}\n"
-                    f"上传 115：{summary.get('uploaded', 0)}/{summary.get('fetched', 0)}\n"
+                    f"上传 115：{summary.get('uploaded', 0)}/{summary.get('fetched', 0)}{already_suffix}\n"
                     f"归档番剧 ID：{summary.get('archived_bangumi_ids') or []}\n"
                     f"禁用 RSS ID：{summary.get('disabled_rss_ids') or []}\n"
                     f"删除种子：{summary.get('deleted_torrents', 0)} 个{missing_suffix}\n"
